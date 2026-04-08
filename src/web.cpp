@@ -1,0 +1,468 @@
+#include "web.h"
+
+#include <Arduino.h>
+#include <SD.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+
+#include "gps.h"
+#include "lte.h"
+
+namespace {
+constexpr const char* AP_SSID = "ELQDrone";
+constexpr uint8_t DNS_PORT = 53;
+constexpr bool FORCE_CAPTIVE_PORTAL = true;
+
+WebServer server(80);
+DNSServer dnsServer;
+bool dnsCaptiveActive = false;
+bool portalSignedIn = false;
+
+bool isInternetReady() {
+  const LteData lte = lteGetData();
+  return lte.dataConnected && lte.ipAddress.length() > 0 && lte.ipAddress != "0.0.0.0";
+}
+
+bool shouldUseCaptivePortal() {
+  if (portalSignedIn) {
+    return false;
+  }
+  return FORCE_CAPTIVE_PORTAL || !isInternetReady();
+}
+
+void sendPortalRedirect() {
+  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  server.sendHeader("Pragma", "no-cache");
+  server.sendHeader("Expires", "-1");
+  server.sendHeader("X-Captive-Portal", "true");
+  server.sendHeader("Captive-Portal", "true");
+  server.sendHeader("X-Captive-Portal-Error", "Disconnected");
+  server.sendHeader("Location", "http://192.168.4.1/");
+  server.send(302, "text/plain", "Redirecting to captive portal...");
+}
+
+void sendPortalLandingPage() {
+  server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  server.sendHeader("Pragma", "no-cache");
+  server.sendHeader("Expires", "-1");
+  server.sendHeader("X-Captive-Portal", "true");
+  server.sendHeader("Captive-Portal", "true");
+  server.sendHeader("Content-Type", "text/html; charset=utf-8");
+  
+  const String html = String(
+    "<!DOCTYPE html>\n"
+    "<html>\n"
+    "<head>\n"
+    "<meta charset='utf-8'>\n"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>\n"
+    "<title>ELQDrone Setup</title>\n"
+    "<style>\n"
+    "body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 0; padding: 20px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); min-height: 100vh; display: flex; align-items: center; justify-content: center; }\n"
+    "#container { background: white; border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.3); padding: 40px; max-width: 500px; width: 100%; }\n"
+    "h1 { color: #333; margin: 0 0 20px 0; text-align: center; }\n"
+    "p { color: #666; line-height: 1.6; }\n"
+    ".status { background: #f0f4ff; padding: 15px; border-radius: 8px; margin: 20px 0; border-left: 4px solid #667eea; }\n"
+    ".info { font-size: 14px; color: #999; text-align: center; margin-top: 20px; }\n"
+    "</style>\n"
+    "</head>\n"
+    "<body>\n"
+    "<div id='container'>\n"
+    "<h1>ELQDrone Network</h1>\n"
+    "<p>You are connected to the <strong>ELQDrone</strong> access point.</p>\n"
+    "<div class='status'>\n"
+    "<strong>Network Status:</strong><br>\n"
+    "Setting up internet gateway...\n"
+    "</div>\n"
+    "<p>This is a captive portal. Your connection will be upgraded to internet access once the LTE modem connects.</p>\n"
+    "<p>You can configure the device at <a href='http://192.168.4.1/'>http://192.168.4.1/</a></p>\n"
+    "<div class='info'>Refreshing in 5 seconds...</div>\n"
+    "<script>setTimeout(() => location.reload(), 5000);</script>\n"
+    "</body>\n"
+    "</html>\n"
+  );
+  
+  server.send(200, "text/html; charset=utf-8", html);
+}
+
+String jsonEscape(const String& input) {
+  String out;
+  out.reserve(input.length() + 16);
+  for (size_t i = 0; i < input.length(); ++i) {
+    const char c = input[i];
+    switch (c) {
+      case '\\':
+        out += "\\\\";
+        break;
+      case '"':
+        out += "\\\"";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        out += c;
+        break;
+    }
+  }
+  return out;
+}
+
+String extractJsonStringField(const String& json, const char* key) {
+  const String quotedKey = String("\"") + key + "\"";
+  const int keyPos = json.indexOf(quotedKey);
+  if (keyPos == -1) {
+    return "";
+  }
+
+  const int colonPos = json.indexOf(':', keyPos + quotedKey.length());
+  if (colonPos == -1) {
+    return "";
+  }
+
+  int firstQuote = json.indexOf('"', colonPos + 1);
+  if (firstQuote == -1) {
+    return "";
+  }
+
+  String value;
+  bool escaping = false;
+  for (int i = firstQuote + 1; i < json.length(); ++i) {
+    const char c = json[i];
+    if (escaping) {
+      switch (c) {
+        case 'n':
+          value += '\n';
+          break;
+        case 'r':
+          value += '\r';
+          break;
+        case 't':
+          value += '\t';
+          break;
+        default:
+          value += c;
+          break;
+      }
+      escaping = false;
+      continue;
+    }
+
+    if (c == '\\') {
+      escaping = true;
+      continue;
+    }
+
+    if (c == '"') {
+      return value;
+    }
+
+    value += c;
+  }
+
+  return "";
+}
+
+String readFileContent(const char* path, size_t maxBytes = 4096) {
+  File file = SD.open(path, FILE_READ);
+  if (!file) {
+    return "";
+  }
+
+  String content;
+  while (file.available() && content.length() < maxBytes) {
+    content += static_cast<char>(file.read());
+  }
+  file.close();
+  return content;
+}
+
+String contentTypeFor(const String& path) {
+  if (path.endsWith(".html")) {
+    return "text/html";
+  }
+  if (path.endsWith(".css")) {
+    return "text/css";
+  }
+  if (path.endsWith(".js")) {
+    return "application/javascript";
+  }
+  if (path.endsWith(".json")) {
+    return "application/json";
+  }
+  if (path.endsWith(".csv")) {
+    return "text/csv";
+  }
+  return "text/plain";
+}
+
+bool serveFromSd(const String& requestPath) {
+  String path = requestPath;
+  if (path == "/") {
+    path = "/www/index.html";
+  } else if (!path.startsWith("/www/") && !path.startsWith("/api/") &&
+             !path.startsWith("/gps") && !path.startsWith("/netinfo") &&
+             !path.startsWith("/logs")) {
+    path = "/www" + path;
+  }
+
+  if (!SD.exists(path.c_str())) {
+    return false;
+  }
+
+  File file = SD.open(path.c_str(), FILE_READ);
+  if (!file) {
+    return false;
+  }
+
+  server.streamFile(file, contentTypeFor(path));
+  file.close();
+  return true;
+}
+
+void handleGps() {
+  const GpsData gps = gpsGetData();
+
+  String payload = "{";
+  payload += "\"hasFix\":" + String(gps.hasFix ? "true" : "false");
+  payload += ",\"fixType\":" + String(gps.fixType);
+  payload += ",\"satellites\":" + String(gps.satellitesUsed);
+  payload += ",\"latitude\":" + String(gps.latitude, 6);
+  payload += ",\"longitude\":" + String(gps.longitude, 6);
+  payload += ",\"altitudeMeters\":" + String(gps.altitudeMeters, 2);
+  payload += ",\"speedKph\":" + String(gps.speedKph, 2);
+  payload += ",\"utcDate\":\"" + jsonEscape(gps.utcDate) + "\"";
+  payload += ",\"utcTime\":\"" + jsonEscape(gps.utcTime) + "\"";
+  payload += ",\"raw\":\"" + jsonEscape(gps.rawInfo) + "\"";
+  payload += "}";
+
+  server.send(200, "application/json", payload);
+}
+
+void handleNetInfo() {
+  const LteData lte = lteGetData();
+
+  String payload = "{";
+  payload += "\"responsive\":" + String(lte.responsive ? "true" : "false");
+  payload += ",\"simReady\":" + String(lte.simReady ? "true" : "false");
+  payload += ",\"dataConnected\":" + String(lte.dataConnected ? "true" : "false");
+  payload += ",\"rssi\":" + String(lte.rssi);
+  payload += ",\"ber\":" + String(lte.ber);
+  payload += ",\"creg\":" + String(lte.creg);
+  payload += ",\"cereg\":" + String(lte.cereg);
+  payload += ",\"cgatt\":" + String(lte.cgatt);
+  payload += ",\"apn\":\"" + jsonEscape(lte.apn) + "\"";
+  payload += ",\"ipAddress\":\"" + jsonEscape(lte.ipAddress) + "\"";
+  payload += ",\"downloadMbps\":-1";
+  payload += ",\"uploadMbps\":-1";
+  payload += ",\"note\":\"Speed test not yet implemented on modem side\"";
+  payload += "}";
+
+  server.send(200, "application/json", payload);
+}
+
+void handleLogs() {
+  const String gpsLog = readFileContent("/gps_log.csv");
+  const String sessionLog = readFileContent("/sessions.log");
+
+  String payload = "{";
+  payload += "\"gpsLog\":\"" + jsonEscape(gpsLog) + "\"";
+  payload += ",\"sessionLog\":\"" + jsonEscape(sessionLog) + "\"";
+  payload += "}";
+
+  server.send(200, "application/json", payload);
+}
+
+void handlePortalSignIn() {
+  portalSignedIn = true;
+  server.send(200, "application/json", "{\"ok\":true,\"signedIn\":true}");
+}
+
+void handlePortalStatus() {
+  String payload = "{";
+  payload += "\"signedIn\":" + String(portalSignedIn ? "true" : "false");
+  payload += ",\"captiveActive\":" + String(shouldUseCaptivePortal() ? "true" : "false");
+  payload += "}";
+  server.send(200, "application/json", payload);
+}
+
+void handleSmsSend() {
+  String to = server.arg("to");
+  String message = server.arg("message");
+
+  const String body = server.arg("plain");
+  if (body.length() > 0) {
+    const String jsonTo = extractJsonStringField(body, "to");
+    const String jsonMessage = extractJsonStringField(body, "message");
+    if (jsonTo.length() > 0) {
+      to = jsonTo;
+    }
+    if (jsonMessage.length() > 0) {
+      message = jsonMessage;
+    }
+  }
+
+  to.trim();
+  message.trim();
+
+  if (to.length() == 0 || message.length() == 0) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Missing to/message\"}");
+    return;
+  }
+
+  if (message.length() > 160) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Message exceeds 160 chars\"}");
+    return;
+  }
+
+  String modemResponse;
+  const bool ok = lteSendSms(to, message, modemResponse);
+
+  String payload = "{";
+  payload += "\"ok\":" + String(ok ? "true" : "false");
+  payload += ",\"to\":\"" + jsonEscape(to) + "\"";
+  payload += ",\"response\":\"" + jsonEscape(modemResponse) + "\"";
+  payload += "}";
+
+  if (ok) {
+    server.send(200, "application/json", payload);
+  } else {
+    server.send(500, "application/json", payload);
+  }
+}
+
+void handleRoot() {
+  if (shouldUseCaptivePortal()) {
+    // Only advertise captive mode while upstream internet is unavailable.
+    server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    server.sendHeader("Pragma", "no-cache");
+    server.sendHeader("Expires", "-1");
+    server.sendHeader("X-Captive-Portal", "true");
+    server.sendHeader("Captive-Portal", "true");
+  }
+  
+  if (serveFromSd("/")) {
+    return;
+  }
+
+  sendPortalLandingPage();
+}
+
+void handleNotFound() {
+  if (serveFromSd(server.uri())) {
+    return;
+  }
+
+  if (shouldUseCaptivePortal()) {
+    // Captive portal: redirect unknown paths only when internet is down.
+    sendPortalRedirect();
+    return;
+  }
+
+  server.send(404, "text/plain", "Not found");
+}
+
+void handleCaptiveProbe() {
+  if (shouldUseCaptivePortal()) {
+    // Common captive network probes should redirect to portal while internet is down.
+    sendPortalRedirect();
+    return;
+  }
+
+  const String uri = server.uri();
+  if (uri == "/ncsi.txt") {
+    server.send(200, "text/plain", "Microsoft NCSI");
+    return;
+  }
+  if (uri == "/connecttest.txt") {
+    server.send(200, "text/plain", "Microsoft Connect Test");
+    return;
+  }
+  if (uri == "/hotspot-detect.html" || uri == "/library/test/success.html" ||
+      uri == "/success.txt" || uri == "/captive.html") {
+    server.send(200, "text/html", "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>");
+    return;
+  }
+
+  server.send(204, "text/plain", "");
+}
+}  // namespace
+
+void webInit() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID);
+
+  Serial.print("[WEB] AP SSID: ");
+  Serial.println(AP_SSID);
+  Serial.print("[WEB] AP IP: ");
+  Serial.println(WiFi.softAPIP());
+
+  server.on("/gps", HTTP_GET, handleGps);
+  server.on("/netinfo", HTTP_GET, handleNetInfo);
+  server.on("/logs", HTTP_GET, handleLogs);
+  server.on("/portal/signin", HTTP_POST, handlePortalSignIn);
+  server.on("/portal/status", HTTP_GET, handlePortalStatus);
+  server.on("/sms/send", HTTP_POST, handleSmsSend);
+  server.on("/", HTTP_GET, handleRoot);
+
+  // Captive portal probe endpoints for major clients.
+  // Android
+  server.on("/generate_204", HTTP_ANY, handleCaptiveProbe);
+  server.on("/gen_204", HTTP_ANY, handleCaptiveProbe);
+  server.on("/gstatic/generate_204", HTTP_ANY, handleCaptiveProbe);
+  
+  // Apple / iOS
+  server.on("/hotspot-detect.html", HTTP_ANY, handleCaptiveProbe);
+  server.on("/library/test/success.html", HTTP_ANY, handleCaptiveProbe);
+  server.on("/success.txt", HTTP_ANY, handleCaptiveProbe);
+  server.on("/captive.html", HTTP_ANY, handleCaptiveProbe);
+  
+  // Windows / NCSI
+  server.on("/ncsi.txt", HTTP_ANY, handleCaptiveProbe);
+  server.on("/connecttest.txt", HTTP_ANY, handleCaptiveProbe);
+  
+  // Generic / Browser
+  server.on("/redirect", HTTP_ANY, handleCaptiveProbe);
+  server.on("/fwlink", HTTP_ANY, handleCaptiveProbe);
+  server.on("/favicon.ico", HTTP_ANY, handleCaptiveProbe);
+  server.on("/apple-touch-icon.png", HTTP_ANY, handleCaptiveProbe);
+  server.on("/wpad.dat", HTTP_ANY, handleCaptiveProbe);
+  
+  // Google / Ubuntu
+  server.on("/chrome-variations/seed", HTTP_ANY, handleCaptiveProbe);
+  server.on("/canonical.html", HTTP_ANY, handleCaptiveProbe);
+
+  server.onNotFound(handleNotFound);
+
+  server.begin();
+  Serial.println("[WEB] HTTP server started.");
+
+  // Start in captive mode by default until LTE internet is available.
+  dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
+  dnsCaptiveActive = true;
+  Serial.println("[WEB] DNS captive portal started.");
+}
+
+void webLoop() {
+  const bool shouldBeCaptive = shouldUseCaptivePortal();
+  if (shouldBeCaptive && !dnsCaptiveActive) {
+    dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
+    dnsCaptiveActive = true;
+    Serial.println("[WEB] DNS captive portal enabled (no internet).");
+  } else if (!shouldBeCaptive && dnsCaptiveActive) {
+    dnsServer.stop();
+    dnsCaptiveActive = false;
+    Serial.println("[WEB] DNS captive portal disabled (internet ready).");
+  }
+
+  if (dnsCaptiveActive) {
+    dnsServer.processNextRequest();  // Handle DNS queries only in captive mode
+  }
+  server.handleClient();
+}
