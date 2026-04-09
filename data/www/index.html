@@ -142,12 +142,12 @@
             <div class="section-kicker">Messaging</div>
             <h2>Template SMS</h2>
           </div>
-          <p class="section-copy">Send a formatted message with your name, contact number, and optional live location.</p>
+          <p class="section-copy">Send a formatted message with your name, contact number, and live location preview.</p>
         </div>
         <div class="content-grid single-column">
           <article class="panel side-panel">
             <div class="sms-form">
-              <div class="sms-note">The portal will attach your name, contact number, and current GPS location to the message.</div>
+              <div class="sms-note">The message box below shows the exact template that will be sent, including current GPS location when available.</div>
 
               <label for="smsSenderName">Sender name</label>
               <input id="smsSenderName" type="text" placeholder="e.g. Juan Dela Cruz" maxlength="40" />
@@ -155,16 +155,14 @@
               <label for="smsSenderContact">Sender contact number</label>
               <input id="smsSenderContact" type="text" placeholder="e.g. +639XXXXXXXXX" maxlength="20" />
 
-              <label class="sms-toggle">
-                <input id="smsAttachLocation" type="checkbox" checked />
-                <span>Attach current GPS location</span>
-              </label>
+              <label for="smsMessageBody">Alert message body</label>
+              <textarea id="smsMessageBody" rows="3" maxlength="220" placeholder="Type your alert message"></textarea>
 
               <label for="smsTo">Phone number</label>
               <input id="smsTo" type="text" placeholder="e.g. +639XXXXXXXXX" maxlength="20" />
 
-              <label for="smsMessage">Message</label>
-              <textarea id="smsMessage" rows="4" maxlength="220" placeholder="Type your alert message"></textarea>
+              <label for="smsMessage">Message preview (what will be sent)</label>
+              <textarea id="smsMessage" rows="6" readonly></textarea>
 
               <button id="smsSendBtn" type="button">Send Template SMS</button>
               <div id="smsStatus" class="sms-status">Idle</div>

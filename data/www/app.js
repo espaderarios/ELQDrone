@@ -126,6 +126,49 @@ function setSmsStatus(text, isError = false) {
   el.className = isError ? "sms-status error" : "sms-status ok";
 }
 
+let latestGpsForSms = {
+  hasFix: false,
+  latitude: null,
+  longitude: null,
+};
+
+function buildSmsPreview(senderName, senderContact, messageBody, gps) {
+  let composed = "ELQDrone\n";
+  composed += "From:";
+  composed += senderName.length > 0 ? senderName : "Unknown";
+  if (senderContact.length > 0) {
+    composed += ` ${senderContact}`;
+  }
+  composed += "\n";
+
+  if (gps.hasFix && Number.isFinite(gps.latitude) && Number.isFinite(gps.longitude)) {
+    const lat = gps.latitude.toFixed(6);
+    const lon = gps.longitude.toFixed(6);
+    composed += `Loc:${lat},${lon}\n`;
+    composed += `Map:https://maps.google.com/?q=${lat},${lon}\n`;
+  }
+
+  composed += "Msg:";
+  composed += messageBody;
+  return composed;
+}
+
+function updateSmsPreview() {
+  const senderNameEl = document.getElementById("smsSenderName");
+  const senderContactEl = document.getElementById("smsSenderContact");
+  const bodyEl = document.getElementById("smsMessageBody");
+  const previewEl = document.getElementById("smsMessage");
+
+  if (!senderNameEl || !senderContactEl || !bodyEl || !previewEl) {
+    return;
+  }
+
+  const senderName = senderNameEl.value.trim();
+  const senderContact = senderContactEl.value.trim();
+  const messageBody = bodyEl.value.trim();
+  previewEl.value = buildSmsPreview(senderName, senderContact, messageBody, latestGpsForSms);
+}
+
 function escapeHtml(value) {
   return String(value || "")
     .replace(/&/g, "&amp;")
@@ -193,20 +236,19 @@ async function refreshSmsInbox() {
 async function sendSmsFromUi() {
   const senderNameEl = document.getElementById("smsSenderName");
   const senderContactEl = document.getElementById("smsSenderContact");
-  const attachLocationEl = document.getElementById("smsAttachLocation");
+  const bodyEl = document.getElementById("smsMessageBody");
   const toEl = document.getElementById("smsTo");
-  const msgEl = document.getElementById("smsMessage");
+  const previewEl = document.getElementById("smsMessage");
   const btnEl = document.getElementById("smsSendBtn");
 
-  if (!senderNameEl || !senderContactEl || !attachLocationEl || !toEl || !msgEl || !btnEl) {
+  if (!senderNameEl || !senderContactEl || !bodyEl || !toEl || !previewEl || !btnEl) {
     return;
   }
 
   const senderName = senderNameEl.value.trim();
   const senderContact = senderContactEl.value.trim();
   const to = toEl.value.trim();
-  const message = msgEl.value.trim();
-  const includeLocation = attachLocationEl.checked;
+  const message = bodyEl.value.trim();
 
   if (!senderName || !senderContact || !to || !message) {
     setSmsStatus("Sender name, contact, recipient, and message are required", true);
@@ -223,6 +265,8 @@ async function sendSmsFromUi() {
     return;
   }
 
+  updateSmsPreview();
+
   btnEl.disabled = true;
   setSmsStatus("Composing template and sending...");
 
@@ -230,7 +274,7 @@ async function sendSmsFromUi() {
     const response = await fetch("/sms/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ to, message, senderName, senderContact, includeLocation }),
+      body: JSON.stringify({ to, message, senderName, senderContact, includeLocation: true }),
     });
 
     const payload = await response.json();
@@ -240,7 +284,8 @@ async function sendSmsFromUi() {
       const suffix = payload.truncated ? " (shortened to 160 chars)" : "";
       const gpsFallback = payload.usedLocationFallback ? " (GPS map link auto-removed for reliable send)" : "";
       setSmsStatus(`Template sent to ${payload.to}${suffix}${gpsFallback}`);
-      msgEl.value = "";
+      bodyEl.value = "";
+      updateSmsPreview();
     }
   } catch (error) {
     setSmsStatus(`Send error: ${error.message}`, true);
@@ -374,6 +419,12 @@ async function refreshGps() {
   lastGpsPingMs = Date.now();
   updateGpsPingAge();
 
+  latestGpsForSms = {
+    hasFix: !!gps.hasFix,
+    latitude: gps.latitude,
+    longitude: gps.longitude,
+  };
+
   if (gps.hasFix) {
     const statusText = `Ping OK · Fix ${gps.fixType} · ${gps.satellites} sats`;
     setStatus("gpsStatus", true, statusText);
@@ -403,6 +454,8 @@ async function refreshGps() {
       mapLink.href = "#";
     }
   }
+
+  updateSmsPreview();
 }
 
 async function refreshNet() {
@@ -465,6 +518,13 @@ if (smsSendBtn) {
   smsSendBtn.addEventListener("click", sendSmsFromUi);
 }
 
+["smsSenderName", "smsSenderContact", "smsMessageBody"].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) {
+    el.addEventListener("input", updateSmsPreview);
+  }
+});
+
 const smsInboxRefreshBtn = document.getElementById("smsInboxRefreshBtn");
 if (smsInboxRefreshBtn) {
   smsInboxRefreshBtn.addEventListener("click", refreshSmsInbox);
@@ -481,3 +541,4 @@ if (gpsTestOnBtn) {
 }
 
 refreshSmsInbox();
+updateSmsPreview();

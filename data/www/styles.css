@@ -776,6 +776,11 @@ pre {
   min-height: 100px;
 }
 
+.sms-form textarea[readonly] {
+  background: rgba(2, 14, 20, 0.62);
+  color: #c9f6ff;
+}
+
 .sms-form button {
   margin-top: 4px;
   border: none;
