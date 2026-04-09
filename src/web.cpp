@@ -688,46 +688,6 @@ void handleSmsInbox() {
   server.send(200, "application/json", payload);
 }
 
-void handleCallStart() {
-  String to = server.arg("to");
-  const String body = server.arg("plain");
-  if (body.length() > 0) {
-    const String jsonTo = extractJsonStringField(body, "to");
-    if (jsonTo.length() > 0) {
-      to = jsonTo;
-    }
-  }
-
-  to.trim();
-
-  if (to.length() == 0) {
-    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Missing target number\"}");
-    return;
-  }
-
-  String dialResponse;
-  const bool callOk = lteDialNumber(to, dialResponse);
-
-  String payload = "{";
-  payload += "\"ok\":" + String(callOk ? "true" : "false");
-  payload += ",\"to\":\"" + jsonEscape(to) + "\"";
-  payload += ",\"callResponse\":\"" + jsonEscape(dialResponse) + "\"";
-  payload += ",\"note\":\"Call started without SMS relay\"";
-  payload += "}";
-
-  server.send(callOk ? 200 : 500, "application/json", payload);
-}
-
-void handleCallHangup() {
-  String response;
-  const bool ok = lteHangupCall(response);
-  String payload = "{";
-  payload += "\"ok\":" + String(ok ? "true" : "false");
-  payload += ",\"response\":\"" + jsonEscape(response) + "\"";
-  payload += "}";
-  server.send(ok ? 200 : 500, "application/json", payload);
-}
-
 void handleRoot() {
   if (shouldUseCaptivePortal()) {
     // Only advertise captive mode while upstream internet is unavailable.
@@ -803,8 +763,6 @@ void webInit() {
   server.on("/portal/status", HTTP_GET, handlePortalStatus);
   server.on("/sms/send", HTTP_POST, handleSmsSend);
   server.on("/sms/inbox", HTTP_GET, handleSmsInbox);
-  server.on("/call/start", HTTP_POST, handleCallStart);
-  server.on("/call/hangup", HTTP_POST, handleCallHangup);
   server.on("/", HTTP_GET, handleRoot);
 
   // Captive portal probe endpoints for major clients.

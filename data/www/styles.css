@@ -268,6 +268,43 @@ body::before {
   padding-left: 18px;
 }
 
+.dev-contact-form {
+  margin-top: 8px;
+}
+
+.dev-contact-list {
+  display: grid;
+  gap: 10px;
+  margin: 14px 0 12px;
+}
+
+.dev-contact-link {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+  text-align: left;
+}
+
+.dev-photo {
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+  object-fit: cover;
+  border: 1px solid rgba(176, 223, 236, 0.35);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+}
+
+.dev-contact-hint {
+  color: var(--text-soft);
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+.dev-contact-hint a {
+  font-weight: 700;
+}
+
 .about-status-list {
   display: grid;
   gap: 12px;

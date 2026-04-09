@@ -332,10 +332,12 @@ void handleSerialUploadLine(const String& line) {
 void processSerialUpload() {
 
   if (receivingFile) {
+    size_t processedThisPass = 0;
+    const size_t maxPerPass = 4096;
     while (serialBytesRemaining > 0 && Serial.available() > 0) {
       const size_t availableBytes = static_cast<size_t>(Serial.available());
-      const size_t chunkSize = min(serialBytesRemaining, min(availableBytes, static_cast<size_t>(256)));
-      uint8_t buffer[256];
+      const size_t chunkSize = min(serialBytesRemaining, min(availableBytes, static_cast<size_t>(1024)));
+      uint8_t buffer[1024];
       const size_t readCount = Serial.readBytes(reinterpret_cast<char*>(buffer), chunkSize);
       if (readCount == 0) {
         break;
@@ -345,6 +347,10 @@ void processSerialUpload() {
         serialUploadFile.write(buffer, readCount);
       }
       serialBytesRemaining -= readCount;
+      processedThisPass += readCount;
+      if (processedThisPass >= maxPerPass) {
+        break;
+      }
     }
 
     if (serialBytesRemaining == 0) {
@@ -477,6 +483,7 @@ static bool testSdWriteRead() {
 }
 
 void setup() {
+  Serial.setRxBufferSize(8192);
   Serial.begin(115200);
   delay(1000);
 
@@ -530,7 +537,7 @@ void setup() {
 void loop() {
   processSerialUpload();
   if (serialUploadMode) {
-    delay(10);
+    delay(1);
     return;
   }
 

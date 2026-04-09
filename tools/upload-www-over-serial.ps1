@@ -1,7 +1,10 @@
 param(
   [string]$Port = "COM3",
   [string]$SourceDir = "data/www",
-  [int]$BaudRate = 115200
+  [int]$BaudRate = 115200,
+  [int]$TxChunkSize = 256,
+  [int]$InterChunkDelayMs = 1,
+  [int]$DoneTimeoutMs = 600000
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,7 +56,7 @@ try {
   $serial.Open()
   Write-Host "Opened $portName. Starting SD upload mode..."
   Send-Line "BEGINSDUPLOAD"
-  Wait-ForPattern "READY" 10000 | Out-Null
+  Wait-ForPattern "READY" 45000 | Out-Null
 
   $dirs = Get-ChildItem -Path $root -Directory -Recurse | Sort-Object FullName
   foreach ($dir in $dirs) {
@@ -74,13 +77,16 @@ try {
 
     $offset = 0
     while ($offset -lt $bytes.Length) {
-      $chunkSize = [Math]::Min(1024, $bytes.Length - $offset)
+      $chunkSize = [Math]::Min($TxChunkSize, $bytes.Length - $offset)
       $serial.BaseStream.Write($bytes, $offset, $chunkSize)
+      if ($InterChunkDelayMs -gt 0) {
+        Start-Sleep -Milliseconds $InterChunkDelayMs
+      }
       $offset += $chunkSize
     }
     $serial.BaseStream.Flush()
 
-    Wait-ForPattern ([regex]::Escape("DONE $sdPath")) 15000 | Out-Null
+    Wait-ForPattern ([regex]::Escape("DONE $sdPath")) $DoneTimeoutMs | Out-Null
   }
 
   Send-Line "ENDSDUPLOAD"

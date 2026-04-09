@@ -126,84 +126,6 @@ function setSmsStatus(text, isError = false) {
   el.className = isError ? "sms-status error" : "sms-status ok";
 }
 
-function setCallStatus(text, isError = false) {
-  const el = document.getElementById("callStatus");
-  if (!el) {
-    return;
-  }
-  el.textContent = text;
-  el.className = isError ? "sms-status error" : "sms-status ok";
-}
-
-let audioContext = null;
-let outgoingRingTimer = null;
-
-function getAudioContext() {
-  if (!window.AudioContext && !window.webkitAudioContext) {
-    return null;
-  }
-
-  if (!audioContext) {
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    audioContext = new Ctx();
-  }
-
-  if (audioContext.state === "suspended") {
-    audioContext.resume().catch(() => {});
-  }
-
-  return audioContext;
-}
-
-function playTone(frequency, durationSeconds, type = "sine", gainValue = 0.07) {
-  const ctx = getAudioContext();
-  if (!ctx) {
-    return;
-  }
-
-  const now = ctx.currentTime;
-  const oscillator = ctx.createOscillator();
-  const gain = ctx.createGain();
-
-  oscillator.type = type;
-  oscillator.frequency.setValueAtTime(frequency, now);
-
-  gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.exponentialRampToValueAtTime(gainValue, now + 0.02);
-  gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSeconds);
-
-  oscillator.connect(gain);
-  gain.connect(ctx.destination);
-
-  oscillator.start(now);
-  oscillator.stop(now + durationSeconds + 0.03);
-}
-
-function startOutgoingRingTone() {
-  stopOutgoingRingTone();
-
-  const playPulse = () => {
-    playTone(440, 0.22, "sine", 0.06);
-    setTimeout(() => playTone(660, 0.2, "sine", 0.05), 220);
-  };
-
-  playPulse();
-  outgoingRingTimer = setInterval(playPulse, 1300);
-}
-
-function stopOutgoingRingTone() {
-  if (outgoingRingTimer) {
-    clearInterval(outgoingRingTimer);
-    outgoingRingTimer = null;
-  }
-}
-
-function playHangupTone() {
-  playTone(720, 0.12, "triangle", 0.055);
-  setTimeout(() => playTone(520, 0.12, "triangle", 0.05), 130);
-  setTimeout(() => playTone(360, 0.16, "triangle", 0.045), 260);
-}
-
 function escapeHtml(value) {
   return String(value || "")
     .replace(/&/g, "&amp;")
@@ -324,74 +246,6 @@ async function sendSmsFromUi() {
     setSmsStatus(`Send error: ${error.message}`, true);
   } finally {
     btnEl.disabled = false;
-  }
-}
-
-async function startCallFromUi() {
-  const toEl = document.getElementById("callTo");
-  const startBtn = document.getElementById("callStartBtn");
-
-  if (!toEl || !startBtn) {
-    return;
-  }
-
-  const to = toEl.value.trim();
-
-  if (!to) {
-    setCallStatus("Phone number is required", true);
-    return;
-  }
-
-  startBtn.disabled = true;
-  setCallStatus("Starting call...");
-  startOutgoingRingTone();
-
-  try {
-    const response = await fetch("/call/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ to }),
-    });
-
-    const payload = await response.json();
-    if (!response.ok || !payload.ok) {
-      setCallStatus(payload.error || payload.callResponse || "Failed to start call", true);
-      return;
-    }
-
-    setCallStatus(`Call active to ${to}.`);
-  } catch (error) {
-    setCallStatus(`Call error: ${error.message}`, true);
-  } finally {
-    stopOutgoingRingTone();
-    startBtn.disabled = false;
-  }
-}
-
-async function hangupCallFromUi() {
-  const hangupBtn = document.getElementById("callHangupBtn");
-  if (!hangupBtn) {
-    return;
-  }
-
-  hangupBtn.disabled = true;
-  setCallStatus("Ending call...");
-
-  try {
-    const response = await fetch("/call/hangup", { method: "POST" });
-    const payload = await response.json();
-
-    if (!response.ok || !payload.ok) {
-      setCallStatus(payload.response || "Failed to hang up", true);
-      return;
-    }
-
-    setCallStatus("Call ended");
-    playHangupTone();
-  } catch (error) {
-    setCallStatus(`Hangup error: ${error.message}`, true);
-  } finally {
-    hangupBtn.disabled = false;
   }
 }
 
@@ -614,16 +468,6 @@ if (smsSendBtn) {
 const smsInboxRefreshBtn = document.getElementById("smsInboxRefreshBtn");
 if (smsInboxRefreshBtn) {
   smsInboxRefreshBtn.addEventListener("click", refreshSmsInbox);
-}
-
-const callStartBtn = document.getElementById("callStartBtn");
-if (callStartBtn) {
-  callStartBtn.addEventListener("click", startCallFromUi);
-}
-
-const callHangupBtn = document.getElementById("callHangupBtn");
-if (callHangupBtn) {
-  callHangupBtn.addEventListener("click", hangupCallFromUi);
 }
 
 const gpsTestOffBtn = document.getElementById("gpsTestOffBtn");
