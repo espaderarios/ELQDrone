@@ -28,4 +28,6 @@ int lteRawAvailable();
 int lteRawRead();
 bool lteSendCommand(const char* cmd, String& response, uint32_t timeoutMs = 1500);
 bool lteSendSms(const String& phoneNumber, const String& message, String& modemResponse);
+bool lteDialNumber(const String& phoneNumber, String& modemResponse);
+bool lteHangupCall(String& modemResponse);
 LteData lteGetData();

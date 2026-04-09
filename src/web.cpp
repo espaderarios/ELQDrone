@@ -86,10 +86,18 @@ void sendPortalLandingPage() {
 }
 
 String jsonEscape(const String& input) {
+  auto appendHex4 = [](String& target, uint8_t value) {
+    static const char* hex = "0123456789ABCDEF";
+    target += "\\u00";
+    target += hex[(value >> 4) & 0x0F];
+    target += hex[value & 0x0F];
+  };
+
   String out;
   out.reserve(input.length() + 16);
   for (size_t i = 0; i < input.length(); ++i) {
-    const char c = input[i];
+    const uint8_t uc = static_cast<uint8_t>(input[i]);
+    const char c = static_cast<char>(uc);
     switch (c) {
       case '\\':
         out += "\\\\";
@@ -107,7 +115,11 @@ String jsonEscape(const String& input) {
         out += "\\t";
         break;
       default:
-        out += c;
+        if (uc < 0x20 || uc == 0x7F) {
+          appendHex4(out, uc);
+        } else {
+          out += c;
+        }
         break;
     }
   }
@@ -169,6 +181,184 @@ String extractJsonStringField(const String& json, const char* key) {
   return "";
 }
 
+bool extractJsonBoolField(const String& json, const char* key, bool defaultValue) {
+  const String quotedKey = String("\"") + key + "\"";
+  const int keyPos = json.indexOf(quotedKey);
+  if (keyPos == -1) {
+    return defaultValue;
+  }
+
+  const int colonPos = json.indexOf(':', keyPos + quotedKey.length());
+  if (colonPos == -1) {
+    return defaultValue;
+  }
+
+  const String tail = json.substring(colonPos + 1);
+  if (tail.indexOf("true") == 0) {
+    return true;
+  }
+  if (tail.indexOf("false") == 0) {
+    return false;
+  }
+  return defaultValue;
+}
+
+String buildSmsTemplate(const String& senderName, const String& senderContact, const String& message,
+                        bool includeLocation, bool includeMapLink = true) {
+  const GpsData gps = gpsGetData();
+
+  String composed;
+  composed.reserve(200);
+  composed += "ELQDrone\n";
+
+  composed += "From:";
+  composed += senderName.length() > 0 ? senderName : String("Unknown");
+  if (senderContact.length() > 0) {
+    composed += " ";
+    composed += senderContact;
+  }
+  composed += "\n";
+
+  if (includeLocation && gps.hasFix) {
+    composed += "Loc:";
+    composed += String(gps.latitude, 6);
+    composed += ",";
+    composed += String(gps.longitude, 6);
+    composed += "\n";
+    if (includeMapLink) {
+      composed += "Map:https://maps.google.com/?q=";
+      composed += String(gps.latitude, 6);
+      composed += ",";
+      composed += String(gps.longitude, 6);
+      composed += "\n";
+    }
+  }
+
+  composed += "Msg:";
+  composed += message;
+  return composed;
+}
+
+String smsTrimToSingleSegment(const String& message, bool& truncated) {
+  truncated = false;
+  if (message.length() <= 160) {
+    return message;
+  }
+  truncated = true;
+  return message.substring(0, 157) + "...";
+}
+
+String extractQuotedToken(const String& input, int tokenIndex) {
+  int current = -1;
+  int start = -1;
+
+  for (int i = 0; i < input.length(); ++i) {
+    if (input[i] != '"') {
+      continue;
+    }
+
+    if (start == -1) {
+      start = i + 1;
+      current++;
+      continue;
+    }
+
+    if (current == tokenIndex) {
+      return input.substring(start, i);
+    }
+    start = -1;
+  }
+
+  return "";
+}
+
+String parseCmglToJsonArray(const String& cmglRaw) {
+  String normalized = cmglRaw;
+  normalized.replace("\r", "");
+
+  String json = "[";
+  bool hasAny = false;
+
+  String line;
+  String currentIndex;
+  String currentStatus;
+  String currentNumber;
+  String currentTimestamp;
+  String currentBody;
+  bool hasCurrent = false;
+
+  auto flushCurrent = [&]() {
+    if (!hasCurrent) {
+      return;
+    }
+
+    currentBody.trim();
+    if (hasAny) {
+      json += ",";
+    }
+    hasAny = true;
+    json += "{";
+    json += "\"index\":\"" + jsonEscape(currentIndex) + "\"";
+    json += ",\"status\":\"" + jsonEscape(currentStatus) + "\"";
+    json += ",\"number\":\"" + jsonEscape(currentNumber) + "\"";
+    json += ",\"timestamp\":\"" + jsonEscape(currentTimestamp) + "\"";
+    json += ",\"body\":\"" + jsonEscape(currentBody) + "\"";
+    json += "}";
+
+    hasCurrent = false;
+    currentIndex = "";
+    currentStatus = "";
+    currentNumber = "";
+    currentTimestamp = "";
+    currentBody = "";
+  };
+
+  for (int i = 0; i <= normalized.length(); ++i) {
+    const bool isLineEnd = (i == normalized.length()) || (normalized[i] == '\n');
+    if (!isLineEnd) {
+      line += normalized[i];
+      continue;
+    }
+
+    String trimmed = line;
+    trimmed.trim();
+    line = "";
+
+    if (trimmed.length() == 0) {
+      continue;
+    }
+
+    if (trimmed.startsWith("+CMGL:")) {
+      flushCurrent();
+
+      const int colon = trimmed.indexOf(':');
+      const int firstComma = trimmed.indexOf(',', colon + 1);
+      currentIndex = firstComma > (colon + 1) ? trimmed.substring(colon + 1, firstComma) : "";
+      currentIndex.trim();
+      currentStatus = extractQuotedToken(trimmed, 0);
+      currentNumber = extractQuotedToken(trimmed, 1);
+      currentTimestamp = extractQuotedToken(trimmed, 3);
+      hasCurrent = true;
+      continue;
+    }
+
+    if (trimmed == "OK") {
+      continue;
+    }
+
+    if (hasCurrent) {
+      if (currentBody.length() > 0) {
+        currentBody += "\n";
+      }
+      currentBody += trimmed;
+    }
+  }
+
+  flushCurrent();
+  json += "]";
+  return json;
+}
+
 String readFileContent(const char* path, size_t maxBytes = 4096) {
   File file = SD.open(path, FILE_READ);
   if (!file) {
@@ -227,6 +417,7 @@ bool serveFromSd(const String& requestPath) {
 }
 
 void handleGps() {
+  (void)gpsRefreshNow();
   const GpsData gps = gpsGetData();
 
   String payload = "{";
@@ -292,41 +483,175 @@ void handlePortalStatus() {
   server.send(200, "application/json", payload);
 }
 
+void handleModemHealth() {
+  const LteData lte = lteGetData();
+  const unsigned long uptime = millis();
+
+  String payload = "{";
+  payload += "\"ok\":true";
+  payload += ",\"timestamp\":" + String(millis());
+  payload += ",\"uptime\":" + String(uptime / 1000);
+  payload += ",\"responsive\":" + String(lte.responsive ? "true" : "false");
+  payload += ",\"simReady\":" + String(lte.simReady ? "true" : "false");
+  payload += ",\"dataConnected\":" + String(lte.dataConnected ? "true" : "false");
+  payload += ",\"rssi\":" + String(lte.rssi);
+  payload += ",\"csq\":" + String(lte.rssi);
+  payload += ",\"ber\":" + String(lte.ber);
+  payload += ",\"creg\":" + String(lte.creg);
+  payload += ",\"cereg\":" + String(lte.cereg);
+  payload += ",\"cgatt\":" + String(lte.cgatt);
+  payload += ",\"apn\":\"" + jsonEscape(lte.apn) + "\"";
+  payload += ",\"ipAddress\":\"" + jsonEscape(lte.ipAddress) + "\"";
+  payload += ",\"signalQuality\":\"";
+  if (lte.rssi >= -85) payload += "Excellent";
+  else if (lte.rssi >= -95) payload += "Good";
+  else if (lte.rssi >= -105) payload += "Fair";
+  else if (lte.rssi >= -115) payload += "Weak";
+  else payload += "No signal";
+  payload += "\"";
+  payload += "}";
+
+  server.send(200, "application/json", payload);
+}
+
+void handleGpsInterferenceTest() {
+  const String action = server.arg("action");
+  
+  if (action.length() == 0) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Missing action parameter (on/off)\"}");
+    return;
+  }
+
+  String modemResponse;
+  bool ok = false;
+  
+  if (action == "off") {
+    // Disable GNSS/GPS on SIM7600G
+    ok = lteSendCommand("AT+CGNSPWR=0", modemResponse, 2000);
+    delay(1000);
+  } else if (action == "on") {
+    // Enable GNSS/GPS on SIM7600G
+    ok = lteSendCommand("AT+CGNSPWR=1", modemResponse, 2000);
+    delay(1000);
+  } else {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid action. Use on or off\"}");
+    return;
+  }
+
+  const LteData lte = lteGetData();
+  
+  String payload = "{";
+  payload += "\"ok\":" + String(ok ? "true" : "false");
+  payload += ",\"action\":\"" + jsonEscape(action) + "\"";
+  payload += ",\"response\":\"" + jsonEscape(modemResponse) + "\"";
+  payload += ",\"modemState\":{";
+  payload += "\"rssi\":" + String(lte.rssi);
+  payload += ",\"creg\":" + String(lte.creg);
+  payload += ",\"cereg\":" + String(lte.cereg);
+  payload += ",\"cgatt\":" + String(lte.cgatt);
+  payload += ",\"simReady\":" + String(lte.simReady ? "true" : "false");
+  payload += ",\"dataConnected\":" + String(lte.dataConnected ? "true" : "false");
+  payload += "}";
+  payload += "}";
+
+  server.send(ok ? 200 : 500, "application/json", payload);
+}
+
 void handleSmsSend() {
   String to = server.arg("to");
   String message = server.arg("message");
+  String senderName = server.arg("senderName");
+  String senderContact = server.arg("senderContact");
+  bool includeLocation = true;
 
   const String body = server.arg("plain");
   if (body.length() > 0) {
     const String jsonTo = extractJsonStringField(body, "to");
     const String jsonMessage = extractJsonStringField(body, "message");
+    const String jsonSenderName = extractJsonStringField(body, "senderName");
+    const String jsonSenderContact = extractJsonStringField(body, "senderContact");
     if (jsonTo.length() > 0) {
       to = jsonTo;
     }
     if (jsonMessage.length() > 0) {
       message = jsonMessage;
     }
+    if (jsonSenderName.length() > 0) {
+      senderName = jsonSenderName;
+    }
+    if (jsonSenderContact.length() > 0) {
+      senderContact = jsonSenderContact;
+    }
+    includeLocation = extractJsonBoolField(body, "includeLocation", true);
   }
 
   to.trim();
   message.trim();
+  senderName.trim();
+  senderContact.trim();
 
   if (to.length() == 0 || message.length() == 0) {
     server.send(400, "application/json", "{\"ok\":false,\"error\":\"Missing to/message\"}");
     return;
   }
 
-  if (message.length() > 160) {
-    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Message exceeds 160 chars\"}");
-    return;
-  }
+  String composedMessage = buildSmsTemplate(senderName, senderContact, message, includeLocation, true);
+  bool truncated = false;
+  composedMessage = smsTrimToSingleSegment(composedMessage, truncated);
 
   String modemResponse;
-  const bool ok = lteSendSms(to, message, modemResponse);
+  bool ok = lteSendSms(to, composedMessage, modemResponse);
+  bool usedLocationFallback = false;
+  String fallbackReason = "";
+
+  // Fallback 1: If send failed with map link, retry without map link
+  if (!ok && includeLocation) {
+    bool fallbackTruncated = false;
+    String fallbackMessage = buildSmsTemplate(senderName, senderContact, message, includeLocation, false);
+    fallbackMessage = smsTrimToSingleSegment(fallbackMessage, fallbackTruncated);
+
+    String retryResponse;
+    const bool retryOk = lteSendSms(to, fallbackMessage, retryResponse);
+    if (retryOk) {
+      ok = true;
+      usedLocationFallback = true;
+      fallbackReason = "Retried without map link";
+      truncated = fallbackTruncated;
+      composedMessage = fallbackMessage;
+      modemResponse = retryResponse;
+    } else {
+      modemResponse += "\n[retry-without-map]\n";
+      modemResponse += retryResponse;
+      
+      // Fallback 2: If still failed, retry without location entirely
+      bool noLocTruncated = false;
+      String noLocMessage = buildSmsTemplate(senderName, senderContact, message, false, false);
+      noLocMessage = smsTrimToSingleSegment(noLocMessage, noLocTruncated);
+      
+      String noLocResponse;
+      const bool noLocOk = lteSendSms(to, noLocMessage, noLocResponse);
+      if (noLocOk) {
+        ok = true;
+        usedLocationFallback = true;
+        fallbackReason = "Retried without location (message was too long)";
+        truncated = noLocTruncated;
+        composedMessage = noLocMessage;
+        modemResponse = noLocResponse;
+      } else {
+        modemResponse += "\n[retry-without-location]\n";
+        modemResponse += noLocResponse;
+      }
+    }
+  }
 
   String payload = "{";
   payload += "\"ok\":" + String(ok ? "true" : "false");
   payload += ",\"to\":\"" + jsonEscape(to) + "\"";
+  payload += ",\"template\":\"" + jsonEscape(composedMessage) + "\"";
+  payload += ",\"length\":" + String(composedMessage.length());
+  payload += ",\"truncated\":" + String(truncated ? "true" : "false");
+  payload += ",\"usedLocationFallback\":" + String(usedLocationFallback ? "true" : "false");
+  payload += ",\"fallbackReason\":\"" + jsonEscape(fallbackReason) + "\"";
   payload += ",\"response\":\"" + jsonEscape(modemResponse) + "\"";
   payload += "}";
 
@@ -335,6 +660,72 @@ void handleSmsSend() {
   } else {
     server.send(500, "application/json", payload);
   }
+}
+
+void handleSmsInbox() {
+  String response;
+
+  if (!lteSendCommand("AT+CMGF=1", response, 2500)) {
+    server.send(500, "application/json", "{\"ok\":false,\"error\":\"Failed to set SMS text mode\"}");
+    return;
+  }
+
+  if (!lteSendCommand("AT+CMGL=\"ALL\"", response, 8000)) {
+    String payload = "{";
+    payload += "\"ok\":false";
+    payload += ",\"error\":\"Failed to query inbox\"";
+    payload += ",\"response\":\"" + jsonEscape(response) + "\"";
+    payload += "}";
+    server.send(500, "application/json", payload);
+    return;
+  }
+
+  String payload = "{";
+  payload += "\"ok\":true";
+  payload += ",\"messagesRaw\":\"" + jsonEscape(response) + "\"";
+  payload += ",\"messages\":" + parseCmglToJsonArray(response);
+  payload += "}";
+  server.send(200, "application/json", payload);
+}
+
+void handleCallStart() {
+  String to = server.arg("to");
+  const String body = server.arg("plain");
+  if (body.length() > 0) {
+    const String jsonTo = extractJsonStringField(body, "to");
+    if (jsonTo.length() > 0) {
+      to = jsonTo;
+    }
+  }
+
+  to.trim();
+
+  if (to.length() == 0) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Missing target number\"}");
+    return;
+  }
+
+  String dialResponse;
+  const bool callOk = lteDialNumber(to, dialResponse);
+
+  String payload = "{";
+  payload += "\"ok\":" + String(callOk ? "true" : "false");
+  payload += ",\"to\":\"" + jsonEscape(to) + "\"";
+  payload += ",\"callResponse\":\"" + jsonEscape(dialResponse) + "\"";
+  payload += ",\"note\":\"Call started without SMS relay\"";
+  payload += "}";
+
+  server.send(callOk ? 200 : 500, "application/json", payload);
+}
+
+void handleCallHangup() {
+  String response;
+  const bool ok = lteHangupCall(response);
+  String payload = "{";
+  payload += "\"ok\":" + String(ok ? "true" : "false");
+  payload += ",\"response\":\"" + jsonEscape(response) + "\"";
+  payload += "}";
+  server.send(ok ? 200 : 500, "application/json", payload);
 }
 
 void handleRoot() {
@@ -405,10 +796,15 @@ void webInit() {
 
   server.on("/gps", HTTP_GET, handleGps);
   server.on("/netinfo", HTTP_GET, handleNetInfo);
+  server.on("/modem/health", HTTP_GET, handleModemHealth);
+  server.on("/modem/gps-test", HTTP_POST, handleGpsInterferenceTest);
   server.on("/logs", HTTP_GET, handleLogs);
   server.on("/portal/signin", HTTP_POST, handlePortalSignIn);
   server.on("/portal/status", HTTP_GET, handlePortalStatus);
   server.on("/sms/send", HTTP_POST, handleSmsSend);
+  server.on("/sms/inbox", HTTP_GET, handleSmsInbox);
+  server.on("/call/start", HTTP_POST, handleCallStart);
+  server.on("/call/hangup", HTTP_POST, handleCallHangup);
   server.on("/", HTTP_GET, handleRoot);
 
   // Captive portal probe endpoints for major clients.

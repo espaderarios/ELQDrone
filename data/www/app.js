@@ -13,6 +13,10 @@ function setText(id, value) {
   }
 }
 
+function setTextMany(ids, value) {
+  ids.forEach((id) => setText(id, value));
+}
+
 function setStatus(id, ok, text) {
   const el = document.getElementById(id);
   if (!el) {
@@ -42,6 +46,77 @@ function setMapLink(latitude, longitude) {
   mapLink.href = `https://maps.google.com/?q=${latitude},${longitude}`;
 }
 
+function setPortalSignInStatus(text, isSignedIn = false) {
+  const el = document.getElementById("portalSignInStatus");
+  if (!el) {
+    return;
+  }
+  el.textContent = text;
+  el.className = isSignedIn ? "portal-signin-status ok" : "portal-signin-status";
+}
+
+function setActiveView(viewName) {
+  const panels = document.querySelectorAll(".view-panel[data-view]");
+  panels.forEach((panel) => {
+    const isActive = panel.dataset.view === viewName;
+    panel.classList.toggle("is-active", isActive);
+  });
+
+  const navButtons = document.querySelectorAll(".view-nav-item[data-view]");
+  navButtons.forEach((button) => {
+    const isActive = button.dataset.view === viewName;
+    button.classList.toggle("active", isActive);
+    button.setAttribute("aria-pressed", isActive ? "true" : "false");
+  });
+
+  if (location.hash !== `#${viewName}`) {
+    history.replaceState(null, "", `#${viewName}`);
+  }
+
+  if (viewName === "diagnostics") {
+    startModemHealthRefresh();
+  } else {
+    stopModemHealthRefresh();
+  }
+}
+
+async function refreshPortalStatus() {
+  try {
+    const status = await fetchJson("/portal/status");
+    if (status.signedIn) {
+      setPortalSignInStatus("Signed in", true);
+    } else {
+      setPortalSignInStatus("Not signed in", false);
+    }
+  } catch {
+    setPortalSignInStatus("Status unavailable", false);
+  }
+}
+
+async function signInPortal() {
+  const btn = document.getElementById("portalSignInBtn");
+  if (!btn) {
+    return;
+  }
+
+  btn.disabled = true;
+  setPortalSignInStatus("Signing in...");
+
+  try {
+    const response = await fetch("/portal/signin", { method: "POST" });
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) {
+      setPortalSignInStatus("Sign in failed");
+    } else {
+      setPortalSignInStatus("Signed in", true);
+    }
+  } catch {
+    setPortalSignInStatus("Sign in failed");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function setSmsStatus(text, isError = false) {
   const el = document.getElementById("smsStatus");
   if (!el) {
@@ -51,49 +126,370 @@ function setSmsStatus(text, isError = false) {
   el.className = isError ? "sms-status error" : "sms-status ok";
 }
 
+function setCallStatus(text, isError = false) {
+  const el = document.getElementById("callStatus");
+  if (!el) {
+    return;
+  }
+  el.textContent = text;
+  el.className = isError ? "sms-status error" : "sms-status ok";
+}
+
+let audioContext = null;
+let outgoingRingTimer = null;
+
+function getAudioContext() {
+  if (!window.AudioContext && !window.webkitAudioContext) {
+    return null;
+  }
+
+  if (!audioContext) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    audioContext = new Ctx();
+  }
+
+  if (audioContext.state === "suspended") {
+    audioContext.resume().catch(() => {});
+  }
+
+  return audioContext;
+}
+
+function playTone(frequency, durationSeconds, type = "sine", gainValue = 0.07) {
+  const ctx = getAudioContext();
+  if (!ctx) {
+    return;
+  }
+
+  const now = ctx.currentTime;
+  const oscillator = ctx.createOscillator();
+  const gain = ctx.createGain();
+
+  oscillator.type = type;
+  oscillator.frequency.setValueAtTime(frequency, now);
+
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.exponentialRampToValueAtTime(gainValue, now + 0.02);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSeconds);
+
+  oscillator.connect(gain);
+  gain.connect(ctx.destination);
+
+  oscillator.start(now);
+  oscillator.stop(now + durationSeconds + 0.03);
+}
+
+function startOutgoingRingTone() {
+  stopOutgoingRingTone();
+
+  const playPulse = () => {
+    playTone(440, 0.22, "sine", 0.06);
+    setTimeout(() => playTone(660, 0.2, "sine", 0.05), 220);
+  };
+
+  playPulse();
+  outgoingRingTimer = setInterval(playPulse, 1300);
+}
+
+function stopOutgoingRingTone() {
+  if (outgoingRingTimer) {
+    clearInterval(outgoingRingTimer);
+    outgoingRingTimer = null;
+  }
+}
+
+function playHangupTone() {
+  playTone(720, 0.12, "triangle", 0.055);
+  setTimeout(() => playTone(520, 0.12, "triangle", 0.05), 130);
+  setTimeout(() => playTone(360, 0.16, "triangle", 0.045), 260);
+}
+
+function escapeHtml(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderSmsInboxCards(messages) {
+  const inboxEl = document.getElementById("smsInboxCards");
+  if (!inboxEl) {
+    return;
+  }
+
+  if (!Array.isArray(messages) || messages.length === 0) {
+    inboxEl.innerHTML = '<div class="inbox-empty">No messages found.</div>';
+    return;
+  }
+
+  inboxEl.innerHTML = messages
+    .map((message) => {
+      const index = escapeHtml(message.index || "--");
+      const status = escapeHtml(message.status || "UNKNOWN");
+      const number = escapeHtml(message.number || "Unknown sender");
+      const timestamp = escapeHtml((message.timestamp || "").replace(",", " "));
+      const body = escapeHtml(message.body || "(empty)").replace(/\n/g, "<br>");
+
+      return `
+        <article class="inbox-card">
+          <div class="inbox-card-head">
+            <span class="inbox-chip">#${index}</span>
+            <span class="inbox-chip inbox-chip-status">${status}</span>
+          </div>
+          <div class="inbox-from">${number}</div>
+          <div class="inbox-time">${timestamp || "No timestamp"}</div>
+          <div class="inbox-body">${body}</div>
+        </article>
+      `;
+    })
+    .join("");
+}
+
+async function refreshSmsInbox() {
+  const inboxEl = document.getElementById("smsInboxCards");
+  if (!inboxEl) {
+    return;
+  }
+
+  inboxEl.innerHTML = '<div class="inbox-empty">Loading inbox...</div>';
+
+  try {
+    const payload = await fetchJson("/sms/inbox");
+    if (!payload.ok) {
+      inboxEl.innerHTML = `<div class="inbox-empty">${escapeHtml(payload.error || "Failed to read inbox.")}</div>`;
+      return;
+    }
+
+    renderSmsInboxCards(payload.messages || []);
+  } catch (error) {
+    inboxEl.innerHTML = `<div class="inbox-empty">${escapeHtml(`Inbox error: ${error.message}`)}</div>`;
+  }
+}
+
 async function sendSmsFromUi() {
+  const senderNameEl = document.getElementById("smsSenderName");
+  const senderContactEl = document.getElementById("smsSenderContact");
+  const attachLocationEl = document.getElementById("smsAttachLocation");
   const toEl = document.getElementById("smsTo");
   const msgEl = document.getElementById("smsMessage");
   const btnEl = document.getElementById("smsSendBtn");
 
-  if (!toEl || !msgEl || !btnEl) {
+  if (!senderNameEl || !senderContactEl || !attachLocationEl || !toEl || !msgEl || !btnEl) {
     return;
   }
 
+  const senderName = senderNameEl.value.trim();
+  const senderContact = senderContactEl.value.trim();
   const to = toEl.value.trim();
   const message = msgEl.value.trim();
+  const includeLocation = attachLocationEl.checked;
+
+  if (!senderName || !senderContact || !to || !message) {
+    setSmsStatus("Sender name, contact, recipient, and message are required", true);
+    return;
+  }
 
   if (!to || !message) {
     setSmsStatus("Phone number and message are required", true);
     return;
   }
 
-  if (message.length > 160) {
-    setSmsStatus("Message is too long (max 160 chars)", true);
+  if (message.length > 220) {
+    setSmsStatus("Message is too long (max 220 chars)", true);
     return;
   }
 
   btnEl.disabled = true;
-  setSmsStatus("Sending...");
+  setSmsStatus("Composing template and sending...");
 
   try {
     const response = await fetch("/sms/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ to, message }),
+      body: JSON.stringify({ to, message, senderName, senderContact, includeLocation }),
     });
 
     const payload = await response.json();
     if (!response.ok || !payload.ok) {
       setSmsStatus(payload.error || "Failed to send SMS", true);
     } else {
-      setSmsStatus(`Sent to ${payload.to}`);
+      const suffix = payload.truncated ? " (shortened to 160 chars)" : "";
+      const gpsFallback = payload.usedLocationFallback ? " (GPS map link auto-removed for reliable send)" : "";
+      setSmsStatus(`Template sent to ${payload.to}${suffix}${gpsFallback}`);
       msgEl.value = "";
     }
   } catch (error) {
     setSmsStatus(`Send error: ${error.message}`, true);
   } finally {
     btnEl.disabled = false;
+  }
+}
+
+async function startCallFromUi() {
+  const toEl = document.getElementById("callTo");
+  const startBtn = document.getElementById("callStartBtn");
+
+  if (!toEl || !startBtn) {
+    return;
+  }
+
+  const to = toEl.value.trim();
+
+  if (!to) {
+    setCallStatus("Phone number is required", true);
+    return;
+  }
+
+  startBtn.disabled = true;
+  setCallStatus("Starting call...");
+  startOutgoingRingTone();
+
+  try {
+    const response = await fetch("/call/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to }),
+    });
+
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) {
+      setCallStatus(payload.error || payload.callResponse || "Failed to start call", true);
+      return;
+    }
+
+    setCallStatus(`Call active to ${to}.`);
+  } catch (error) {
+    setCallStatus(`Call error: ${error.message}`, true);
+  } finally {
+    stopOutgoingRingTone();
+    startBtn.disabled = false;
+  }
+}
+
+async function hangupCallFromUi() {
+  const hangupBtn = document.getElementById("callHangupBtn");
+  if (!hangupBtn) {
+    return;
+  }
+
+  hangupBtn.disabled = true;
+  setCallStatus("Ending call...");
+
+  try {
+    const response = await fetch("/call/hangup", { method: "POST" });
+    const payload = await response.json();
+
+    if (!response.ok || !payload.ok) {
+      setCallStatus(payload.response || "Failed to hang up", true);
+      return;
+    }
+
+    setCallStatus("Call ended");
+    playHangupTone();
+  } catch (error) {
+    setCallStatus(`Hangup error: ${error.message}`, true);
+  } finally {
+    hangupBtn.disabled = false;
+  }
+}
+
+let modemHealthRefreshTimer = null;
+
+async function refreshModemHealth() {
+  try {
+    const payload = await fetchJson("/modem/health");
+    console.log("[refreshModemHealth] Received payload:", payload);
+    if (!payload.ok) {
+      console.warn("[refreshModemHealth] Payload ok=false, skipping update");
+      return;
+    }
+
+    const now = new Date();
+    setText("diagLastUpdate", `Updated ${now.toLocaleTimeString()}`);
+
+    setText("diagSignalQuality", payload.signalQuality || "--");
+    setText("diagRssi", `RSSI: ${payload.rssi} dBm`);
+
+    const cregMap = { 0: "Not registered", 1: "Home", 2: "Searching", 5: "Roaming", "-1": "Unknown" };
+    const cregStatus = cregMap[payload.creg] || `State ${payload.creg}`;
+    setText("diagCreg", cregStatus);
+    setText("diagCregNote", `CREG: ${payload.creg}`);
+
+    const ceregMap = { 0: "Not registered", 1: "Home", 2: "Searching", 5: "Roaming", "-1": "Unknown" };
+    const ceregStatus = ceregMap[payload.cereg] || `State ${payload.cereg}`;
+    setText("diagCereg", ceregStatus);
+    setText("diagCeregNote", `CEREG: ${payload.cereg} (Packet Domain)`);
+
+    const cgattStatus = payload.cgatt ? "Attached" : "Detached";
+    setText("diagCgatt", cgattStatus);
+    setText("diagCgattNote", `CGATT: ${payload.cgatt}`);
+
+    const simStatus = payload.simReady ? "Ready" : "Not ready";
+    setText("diagSimReady", simStatus);
+    setText("diagSimNote", payload.simReady ? "SIM detected" : "No SIM");
+
+    const dataStatus = payload.dataConnected ? "Connected" : "Not connected";
+    setText("diagDataConnected", dataStatus);
+    const ipDisplay = payload.ipAddress && payload.ipAddress !== "0.0.0.0" ? payload.ipAddress : "--";
+    setText("diagIpAddress", `IP: ${ipDisplay}`);
+  } catch (error) {
+    //silently ignore refresh errors
+  }
+}
+
+function startModemHealthRefresh() {
+  if (modemHealthRefreshTimer) {
+    clearInterval(modemHealthRefreshTimer);
+  }
+  refreshModemHealth();
+  modemHealthRefreshTimer = setInterval(refreshModemHealth, 2500);
+}
+
+function stopModemHealthRefresh() {
+  if (modemHealthRefreshTimer) {
+    clearInterval(modemHealthRefreshTimer);
+    modemHealthRefreshTimer = null;
+  }
+}
+
+async function testGpsInterference(action) {
+  const resultEl = document.getElementById("gpsTestResult");
+  const offBtn = document.getElementById("gpsTestOffBtn");
+  const onBtn = document.getElementById("gpsTestOnBtn");
+
+  if (!resultEl || !offBtn || !onBtn) {
+    return;
+  }
+
+  offBtn.disabled = true;
+  onBtn.disabled = true;
+  resultEl.textContent = `${action === "off" ? "Disabling" : "Enabling"} GPS...`;
+  resultEl.className = "sms-status ok";
+
+  try {
+    const response = await fetch(`/modem/gps-test?action=${action}`, { method: "POST" });
+    const payload = await response.json();
+
+    if (!response.ok || !payload.ok) {
+      resultEl.textContent = `Failed: ${payload.response || "Unknown error"}`;
+      resultEl.className = "sms-status error";
+      return;
+    }
+
+    const state = payload.modemState;
+    const summary = `GPS ${action === "off" ? "disabled" : "enabled"}. RSSI: ${state.rssi} dBm, CREG: ${state.creg}, CEREG: ${state.cereg}, CGATT: ${state.cgatt}`;
+    resultEl.textContent = summary;
+    resultEl.className = "sms-status ok";
+
+    refreshModemHealth();
+  } catch (error) {
+    resultEl.textContent = `Test error: ${error.message}`;
+    resultEl.className = "sms-status error";
+  } finally {
+    offBtn.disabled = false;
+    onBtn.disabled = false;
   }
 }
 
@@ -125,18 +521,26 @@ async function refreshGps() {
   updateGpsPingAge();
 
   if (gps.hasFix) {
-    setStatus("gpsStatus", true, `Ping OK · Fix ${gps.fixType} · ${gps.satellites} sats`);
+    const statusText = `Ping OK · Fix ${gps.fixType} · ${gps.satellites} sats`;
+    setStatus("gpsStatus", true, statusText);
+    setStatus("gpsStatusLocation", true, statusText);
+    setText("gpsAboutStatus", statusText);
     const coords = `${gps.latitude.toFixed(6)}, ${gps.longitude.toFixed(6)}`;
-    setText("gpsCoords", coords);
-    setText("gpsCoordsLarge", coords);
+    setTextMany(["gpsCoords", "gpsCoordsLocation", "gpsCoordsLarge"], coords);
     setText("gpsDistance", `Altitude: ${gps.altitudeMeters.toFixed(2)} m · Satellites: ${gps.satellites}`);
     setText("gpsHint", `${gps.altitudeMeters.toFixed(2)} m altitude · ${gps.speedKph.toFixed(2)} kph`);
+    setText("locationAltitude", `${gps.altitudeMeters.toFixed(2)} m`);
+    setText("gpsRaw", gps.raw || "--");
     setMapLink(gps.latitude, gps.longitude);
   } else {
-    setNeutralStatus("gpsStatus", "Ping OK · GNSS waiting");
+    const waitingStatus = "Ping OK · GNSS waiting";
+    setNeutralStatus("gpsStatus", waitingStatus);
+    setNeutralStatus("gpsStatusLocation", waitingStatus);
+    setText("gpsAboutStatus", waitingStatus);
     const waitingText = gps.raw || "Waiting for satellites...";
-    setText("gpsCoords", waitingText);
-    setText("gpsCoordsLarge", waitingText);
+    setTextMany(["gpsCoords", "gpsCoordsLocation", "gpsCoordsLarge"], waitingText);
+    setText("locationAltitude", "--");
+    setText("gpsRaw", gps.raw || "--");
     setGpsFallback(
       "The map is not loading because the SIM7600G does not have a valid GPS fix yet. Move near a window or open sky, and keep the GPS antenna clear of metal, then wait for enough satellites."
     );
@@ -149,7 +553,9 @@ async function refreshGps() {
 
 async function refreshNet() {
   const net = await fetchJson("/netinfo");
-  setStatus("lteStatus", net.dataConnected, net.dataConnected ? "Internet up" : "No data");
+  const lteText = net.dataConnected ? "Internet up" : "No data";
+  setStatus("lteStatus", net.dataConnected, lteText);
+  setText("lteAboutStatus", lteText);
   setText("rssi", `RSSI ${net.rssi}`);
   setText("simReady", net.simReady ? "SIM ready" : "SIM missing");
   setText("registered", `CREG ${net.creg} · CEREG ${net.cereg}`);
@@ -167,11 +573,16 @@ async function refreshLogs() {
 
 async function tick() {
   try {
-    setNeutralStatus("wifiStatus", "Connected to ELQDrone");
-    await Promise.all([refreshGps(), refreshNet(), refreshLogs()]);
+    const wifiText = "Connected to ELQDrone";
+    setNeutralStatus("wifiStatus", wifiText);
+    setText("wifiStatusTop", "Online");
+    setText("wifiStatusAbout", "Online");
+    await Promise.all([refreshGps(), refreshNet(), refreshLogs(), refreshPortalStatus()]);
     updateTimestamp();
   } catch (error) {
     setNeutralStatus("wifiStatus", "Telemetry error");
+    setText("wifiStatusTop", "Error");
+    setText("wifiStatusAbout", "Error");
     setText("logs", `Error fetching data: ${error.message}`);
   }
 }
@@ -180,7 +591,49 @@ tick();
 setInterval(updateGpsPingAge, 1000);
 setInterval(tick, 30000);
 
+const navButtons = document.querySelectorAll(".view-nav-item[data-view]");
+navButtons.forEach((button) => {
+  button.addEventListener("click", () => setActiveView(button.dataset.view || "home"));
+});
+
+setActiveView((location.hash || "#home").replace("#", "") || "home");
+window.addEventListener("hashchange", () => {
+  setActiveView((location.hash || "#home").replace("#", "") || "home");
+});
+
+const portalSignInBtn = document.getElementById("portalSignInBtn");
+if (portalSignInBtn) {
+  portalSignInBtn.addEventListener("click", signInPortal);
+}
+
 const smsSendBtn = document.getElementById("smsSendBtn");
 if (smsSendBtn) {
   smsSendBtn.addEventListener("click", sendSmsFromUi);
 }
+
+const smsInboxRefreshBtn = document.getElementById("smsInboxRefreshBtn");
+if (smsInboxRefreshBtn) {
+  smsInboxRefreshBtn.addEventListener("click", refreshSmsInbox);
+}
+
+const callStartBtn = document.getElementById("callStartBtn");
+if (callStartBtn) {
+  callStartBtn.addEventListener("click", startCallFromUi);
+}
+
+const callHangupBtn = document.getElementById("callHangupBtn");
+if (callHangupBtn) {
+  callHangupBtn.addEventListener("click", hangupCallFromUi);
+}
+
+const gpsTestOffBtn = document.getElementById("gpsTestOffBtn");
+if (gpsTestOffBtn) {
+  gpsTestOffBtn.addEventListener("click", () => testGpsInterference("off"));
+}
+
+const gpsTestOnBtn = document.getElementById("gpsTestOnBtn");
+if (gpsTestOnBtn) {
+  gpsTestOnBtn.addEventListener("click", () => testGpsInterference("on"));
+}
+
+refreshSmsInbox();

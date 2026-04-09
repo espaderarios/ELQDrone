@@ -1067,6 +1067,39 @@ bool lteSendSms(const String& phoneNumber, const String& message, String& modemR
   return false;
 }
 
+bool lteDialNumber(const String& phoneNumber, String& modemResponse) {
+  modemResponse = "";
+
+  if (dataModeActive) {
+    modemResponse = "PPP data mode active";
+    return false;
+  }
+
+  if (!modemResponsive) {
+    modemResponse = "Modem not responsive";
+    return false;
+  }
+
+  const String dialCmd = String("ATD") + phoneNumber + ";";
+  return lteSendCommand(dialCmd.c_str(), modemResponse, 7000);
+}
+
+bool lteHangupCall(String& modemResponse) {
+  modemResponse = "";
+
+  if (dataModeActive) {
+    modemResponse = "PPP data mode active";
+    return false;
+  }
+
+  if (!modemResponsive) {
+    modemResponse = "Modem not responsive";
+    return false;
+  }
+
+  return lteSendCommand("AT+CHUP", modemResponse, 4000);
+}
+
 void lteInit() {
   Serial.println("\n[LTE] ========== SIM7600G INITIALIZATION ==========");
   Serial.print("[LTE] UART RX pin: GPIO");

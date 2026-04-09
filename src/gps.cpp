@@ -9,12 +9,15 @@
 namespace {
 constexpr uint32_t GPS_STATUS_INTERVAL_MS = 10000;
 constexpr uint32_t GPS_LOG_INTERVAL_MS = 30000;
+constexpr uint32_t GNSS_LTE_PAUSE_MIN_MS = 45000;
 
 unsigned long lastStatusMs = 0;
 unsigned long lastLogMs = 0;
 unsigned long lastPowerRetryMs = 0;
 unsigned long gnssEarliestInitMs = 0;
+unsigned long gnssPauseUntilMs = 0;
 bool gnssPowerOn = false;
+bool gnssPausedForLte = false;
 GpsData currentGpsData = {
     false, 0, 0, 0.0, 0.0, 0.0, 0.0, "", "", ""};
 
@@ -66,6 +69,10 @@ String extractGnsLine(const String& response, const char* prefix) {
 }
 
 bool ensureGnssPowerOn() {
+  if (gnssPausedForLte && millis() < gnssPauseUntilMs) {
+    return false;
+  }
+
   if (gnssPowerOn) {
     return true;
   }
@@ -87,26 +94,21 @@ bool ensureGnssPowerOn() {
 
   String response;
 
-  if ((lteSendCommand("AT+CGNSSPWR?", response, 2000) && response.indexOf(": 1") != -1) ||
-      (lteSendCommand("AT+CGNSPWR?", response, 2000) && response.indexOf(": 1") != -1)) {
+  // Check if GNSS is already on
+  if (lteSendCommand("AT+CGNSPWR?", response, 2000) && response.indexOf(": 1") != -1) {
     gnssPowerOn = true;
     Serial.println("[GPS] GNSS already enabled.");
     return true;
   }
 
-  if (lteSendCommand("AT+CGNSSPWR=1", response, 4000)) {
-    gnssPowerOn = true;
-    Serial.println("[GPS] GNSS power enabled via AT+CGNSSPWR=1.");
-    return true;
-  }
-
+  // Try primary power command
   if (lteSendCommand("AT+CGNSPWR=1", response, 4000)) {
     gnssPowerOn = true;
     Serial.println("[GPS] GNSS power enabled via AT+CGNSPWR=1.");
     return true;
   }
 
-  // Fallback command supported by some firmware variants.
+  // Fallback: Try alternate command
   if (lteSendCommand("AT+CGPS=1", response, 4000)) {
     gnssPowerOn = true;
     Serial.println("[GPS] GNSS power enabled via AT+CGPS=1.");
@@ -117,12 +119,60 @@ bool ensureGnssPowerOn() {
   return false;
 }
 
+bool lteNeedsPriority(const LteData& lte) {
+  if (!lte.responsive) {
+    return true;
+  }
+
+  const bool voiceRegistered = (lte.creg == 1 || lte.creg == 5);
+  const bool packetRegistered = (lte.cereg == 1 || lte.cereg == 5);
+
+  if (!voiceRegistered || !packetRegistered) {
+    return true;
+  }
+
+  if (lte.rssi <= -105) {
+    return true;
+  }
+
+  return false;
+}
+
+void enforceLteFirstCoexistence() {
+  const unsigned long now = millis();
+  const LteData lte = lteGetData();
+  const bool weakOrSearching = lteNeedsPriority(lte);
+
+  if (weakOrSearching) {
+    if (!gnssPausedForLte) {
+      gnssPausedForLte = true;
+      gnssPauseUntilMs = now + GNSS_LTE_PAUSE_MIN_MS;
+      if (gnssPowerOn) {
+        String response;
+        if (lteSendCommand("AT+CGNSPWR=0", response, 2500)) {
+          gnssPowerOn = false;
+          Serial.println("[GPS] GNSS paused to prioritize LTE stability.");
+        }
+      }
+    } else if (now >= gnssPauseUntilMs) {
+      gnssPauseUntilMs = now + 15000;
+    }
+    return;
+  }
+
+  if (gnssPausedForLte && now >= gnssPauseUntilMs) {
+    gnssPausedForLte = false;
+    Serial.println("[GPS] LTE recovered. GNSS may resume.");
+  }
+}
+
 void parseGnsInfo(const String& line) {
   currentGpsData.rawInfo = line;
   currentGpsData.hasFix = false;
   currentGpsData.latitude = 0.0;
   currentGpsData.longitude = 0.0;
   currentGpsData.speedKph = 0.0;
+  currentGpsData.satellitesUsed = 0;
 
   const int colon = line.indexOf(':');
   if (colon == -1 || colon + 1 >= line.length()) {
@@ -137,11 +187,12 @@ void parseGnsInfo(const String& line) {
   }
 
   if (line.startsWith("+CGNSINF:")) {
-    if (count < 9) {
+    if (count < 16) {
       return;
     }
+    const int fixStatus = fields[1].toInt();
     currentGpsData.fixType = fields[8].toInt();
-    currentGpsData.satellitesUsed = fields[1].toInt();
+    currentGpsData.satellitesUsed = fields[15].toInt();
     currentGpsData.utcDate = fields[2].length() >= 8 ? fields[2].substring(0, 8) : fields[2];
     currentGpsData.utcTime = fields[2].length() >= 14 ? fields[2].substring(8, 14) : fields[2];
     currentGpsData.altitudeMeters = fields[5].toDouble();
@@ -150,8 +201,43 @@ void parseGnsInfo(const String& line) {
     if (looksLikeDecimalCoordinate(fields[3]) && looksLikeDecimalCoordinate(fields[4])) {
       currentGpsData.latitude = fields[3].toDouble();
       currentGpsData.longitude = fields[4].toDouble();
-      currentGpsData.hasFix = fields[1].toInt() == 1;
+      currentGpsData.hasFix = fixStatus == 1;
     }
+    return;
+  }
+
+  if (line.startsWith("+CGPSINFO:")) {
+    if (count < 8) {
+      return;
+    }
+
+    const String latValue = fields[0];
+    const String latHemisphere = fields[1];
+    const String lonValue = fields[2];
+    const String lonHemisphere = fields[3];
+
+    if (latValue.length() == 0 || lonValue.length() == 0) {
+      return;
+    }
+
+    double lat = ddmmToDecimal(latValue);
+    double lon = ddmmToDecimal(lonValue);
+
+    if (latHemisphere.equalsIgnoreCase("S")) {
+      lat = -lat;
+    }
+    if (lonHemisphere.equalsIgnoreCase("W")) {
+      lon = -lon;
+    }
+
+    currentGpsData.fixType = 1;
+    currentGpsData.latitude = lat;
+    currentGpsData.longitude = lon;
+    currentGpsData.hasFix = true;
+    currentGpsData.utcDate = fields[4];
+    currentGpsData.utcTime = fields[5];
+    currentGpsData.altitudeMeters = fields[6].toDouble();
+    currentGpsData.speedKph = fields[7].toDouble();
     return;
   }
 
@@ -217,19 +303,41 @@ void maybeLogGpsToSd() {
   logFile.close();
 }
 
-void printGpsStatus() {
-  if (!ensureGnssPowerOn()) {
-    return;
+bool pollGnssLocation(bool logToSerial) {
+  if (lteDataModeActive()) {
+    if (logToSerial) {
+      Serial.println("[GPS] Skipping GNSS refresh while PPP/data mode is active.");
+    }
+    return false;
   }
 
   String response;
-  if (lteSendCommand("AT+CGNSSINFO", response, 2000) || lteSendCommand("AT+CGNSINF", response, 2000)) {
-    String line = extractGnsLine(response, "+CGNSSINFO:");
-    if (line.length() == 0) {
-      line = extractGnsLine(response, "+CGNSINF:");
+  const char* commandCandidates[] = {
+      "AT+CGNSINF",
+      "AT+CGNSSINFO",
+      "AT+CGPSINFO",
+  };
+
+  const char* lineCandidates[] = {
+      "+CGNSINF:",
+      "+CGNSSINFO:",
+      "+CGPSINFO:",
+  };
+
+  for (size_t i = 0; i < 3; ++i) {
+    if (!lteSendCommand(commandCandidates[i], response, 2000)) {
+      continue;
     }
-    if (line.length() > 0) {
-      parseGnsInfo(line);
+
+    const String line = extractGnsLine(response, lineCandidates[i]);
+    if (line.length() == 0) {
+      continue;
+    }
+
+    parseGnsInfo(line);
+    gnssPowerOn = true;
+
+    if (logToSerial) {
       Serial.print("[GPS] ");
       Serial.println(line);
       if (currentGpsData.hasFix) {
@@ -242,25 +350,21 @@ void printGpsStatus() {
       } else {
         Serial.println("[GPS] Fix: NO (GNSS running, waiting for satellites)");
       }
-      return;
     }
+    return true;
   }
 
-  // Fallback for firmware variants exposing AT+CGPSINFO.
-  if (lteSendCommand("AT+CGPSINFO", response, 2000)) {
-    const String line = extractGnsLine(response, "+CGPSINFO:");
-    if (line.length() > 0) {
-      currentGpsData.rawInfo = line;
-      Serial.print("[GPS] ");
-      Serial.println(line);
-      if (line.indexOf(",,,,,,") != -1 || line.endsWith(":") || line.endsWith(",")) {
-        currentGpsData.hasFix = false;
-        Serial.println("[GPS] Fix: NO (waiting for GNSS fix)");
-      } else {
-        Serial.println("[GPS] Fix: POSSIBLE (legacy CGPSINFO format)");
-      }
-      return;
-    }
+  return false;
+}
+
+void printGpsStatus() {
+  const bool powerReady = ensureGnssPowerOn();
+  if (!powerReady) {
+    Serial.println("[GPS] GNSS power command unavailable; trying location queries anyway.");
+  }
+
+  if (pollGnssLocation(true)) {
+    return;
   }
 
   Serial.println("[GPS] No GNSS location response yet.");
@@ -278,6 +382,7 @@ void gpsLoop() {
   }
 
   const unsigned long now = millis();
+  enforceLteFirstCoexistence();
 
   if (now - lastStatusMs >= GPS_STATUS_INTERVAL_MS) {
     lastStatusMs = now;
@@ -285,6 +390,10 @@ void gpsLoop() {
   }
 
   maybeLogGpsToSd();
+}
+
+bool gpsRefreshNow() {
+  return pollGnssLocation(false);
 }
 
 GpsData gpsGetData() {

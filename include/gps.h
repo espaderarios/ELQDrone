@@ -17,4 +17,5 @@ struct GpsData {
 
 void gpsInit();
 void gpsLoop();
+bool gpsRefreshNow();
 GpsData gpsGetData();
