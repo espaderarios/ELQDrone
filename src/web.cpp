@@ -239,6 +239,37 @@ String buildSmsTemplate(const String& senderName, const String& senderContact, c
   return composed;
 }
 
+String normalizePhoneNumber(String input) {
+  input.trim();
+
+  String cleaned;
+  cleaned.reserve(input.length());
+  for (int i = 0; i < input.length(); ++i) {
+    const char c = input[i];
+    if ((c >= '0' && c <= '9') || (c == '+' && cleaned.length() == 0)) {
+      cleaned += c;
+    }
+  }
+
+  if (cleaned.startsWith("+63") && cleaned.length() == 13) {
+    return cleaned;
+  }
+
+  if (cleaned.startsWith("63") && cleaned.length() == 12) {
+    return String("+") + cleaned;
+  }
+
+  if (cleaned.startsWith("09") && cleaned.length() == 11) {
+    return String("+63") + cleaned.substring(1);
+  }
+
+  if (cleaned.startsWith("9") && cleaned.length() == 10) {
+    return String("+63") + cleaned;
+  }
+
+  return cleaned;
+}
+
 String smsTrimToSingleSegment(const String& message, bool& truncated) {
   truncated = false;
   if (message.length() <= 160) {
@@ -585,7 +616,7 @@ void handleSmsSend() {
     includeLocation = extractJsonBoolField(body, "includeLocation", true);
   }
 
-  to.trim();
+  to = normalizePhoneNumber(to);
   message.trim();
   senderName.trim();
   senderContact.trim();
@@ -595,7 +626,24 @@ void handleSmsSend() {
     return;
   }
 
-  String composedMessage = buildSmsTemplate(senderName, senderContact, message, includeLocation, true);
+  if (to.length() < 10) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid destination number\"}");
+    return;
+  }
+
+  const LteData net = lteGetData();
+  const bool isCircuitRegistered = (net.creg == 1 || net.creg == 5);
+  const bool isPacketRegistered = (net.cereg == 1 || net.cereg == 5);
+  if (!net.simReady || (!isCircuitRegistered && !isPacketRegistered)) {
+    String err = "{\"ok\":false,\"error\":\"Network not ready for SMS";
+    err += " (SIM=" + String(net.simReady ? "ready" : "not-ready");
+    err += ", CREG=" + String(net.creg);
+    err += ", CEREG=" + String(net.cereg) + ")\"}";
+    server.send(503, "application/json", err);
+    return;
+  }
+
+  String composedMessage = buildSmsTemplate(senderName, senderContact, message, includeLocation, false);
   bool truncated = false;
   composedMessage = smsTrimToSingleSegment(composedMessage, truncated);
 
@@ -604,43 +652,24 @@ void handleSmsSend() {
   bool usedLocationFallback = false;
   String fallbackReason = "";
 
-  // Fallback 1: If send failed with map link, retry without map link
+  // Fallback: If send failed with location block, retry without location entirely.
   if (!ok && includeLocation) {
-    bool fallbackTruncated = false;
-    String fallbackMessage = buildSmsTemplate(senderName, senderContact, message, includeLocation, false);
-    fallbackMessage = smsTrimToSingleSegment(fallbackMessage, fallbackTruncated);
+    bool noLocTruncated = false;
+    String noLocMessage = buildSmsTemplate(senderName, senderContact, message, false, false);
+    noLocMessage = smsTrimToSingleSegment(noLocMessage, noLocTruncated);
 
-    String retryResponse;
-    const bool retryOk = lteSendSms(to, fallbackMessage, retryResponse);
-    if (retryOk) {
+    String noLocResponse;
+    const bool noLocOk = lteSendSms(to, noLocMessage, noLocResponse);
+    if (noLocOk) {
       ok = true;
       usedLocationFallback = true;
-      fallbackReason = "Retried without map link";
-      truncated = fallbackTruncated;
-      composedMessage = fallbackMessage;
-      modemResponse = retryResponse;
+      fallbackReason = "Retried without location";
+      truncated = noLocTruncated;
+      composedMessage = noLocMessage;
+      modemResponse = noLocResponse;
     } else {
-      modemResponse += "\n[retry-without-map]\n";
-      modemResponse += retryResponse;
-      
-      // Fallback 2: If still failed, retry without location entirely
-      bool noLocTruncated = false;
-      String noLocMessage = buildSmsTemplate(senderName, senderContact, message, false, false);
-      noLocMessage = smsTrimToSingleSegment(noLocMessage, noLocTruncated);
-      
-      String noLocResponse;
-      const bool noLocOk = lteSendSms(to, noLocMessage, noLocResponse);
-      if (noLocOk) {
-        ok = true;
-        usedLocationFallback = true;
-        fallbackReason = "Retried without location (message was too long)";
-        truncated = noLocTruncated;
-        composedMessage = noLocMessage;
-        modemResponse = noLocResponse;
-      } else {
-        modemResponse += "\n[retry-without-location]\n";
-        modemResponse += noLocResponse;
-      }
+      modemResponse += "\n[retry-without-location]\n";
+      modemResponse += noLocResponse;
     }
   }
 

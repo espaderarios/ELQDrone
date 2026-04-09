@@ -126,6 +126,12 @@ function setSmsStatus(text, isError = false) {
   el.className = isError ? "sms-status error" : "sms-status ok";
 }
 
+function extractCmgsRef(modemResponse) {
+  const text = String(modemResponse || "");
+  const match = text.match(/\+CMGS:\s*(\d+)/);
+  return match ? match[1] : "";
+}
+
 let latestGpsForSms = {
   hasFix: false,
   latitude: null,
@@ -145,7 +151,6 @@ function buildSmsPreview(senderName, senderContact, messageBody, gps) {
     const lat = gps.latitude.toFixed(6);
     const lon = gps.longitude.toFixed(6);
     composed += `Loc:${lat},${lon}\n`;
-    composed += `Map:https://maps.google.com/?q=${lat},${lon}\n`;
   }
 
   composed += "Msg:";
@@ -283,7 +288,9 @@ async function sendSmsFromUi() {
     } else {
       const suffix = payload.truncated ? " (shortened to 160 chars)" : "";
       const gpsFallback = payload.usedLocationFallback ? " (GPS map link auto-removed for reliable send)" : "";
-      setSmsStatus(`Template sent to ${payload.to}${suffix}${gpsFallback}`);
+      const cmgsRef = extractCmgsRef(payload.response);
+      const refText = cmgsRef ? ` [CMGS:${cmgsRef}]` : "";
+      setSmsStatus(`Submitted to network for ${payload.to}${suffix}${gpsFallback}${refText}`);
       bodyEl.value = "";
       updateSmsPreview();
     }
