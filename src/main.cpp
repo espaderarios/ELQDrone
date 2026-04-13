@@ -8,6 +8,8 @@
 
 #define SD_CS 5
 
+bool sdCardAvailable = false;
+
 namespace {
 bool serialUploadMode = false;
 bool receivingFile = false;
@@ -482,55 +484,52 @@ static bool testSdWriteRead() {
   return true;
 }
 
+static bool initializeSdCard() {
+  SPI.begin(18, 19, 23, SD_CS);
+
+  if (SD.begin(SD_CS)) {
+    if (testSdWriteRead()) {
+      printSdCardInfo();
+      return true;
+    }
+    Serial.println("[SETUP WARN] SD mounted, but read/write verification failed.");
+    return false;
+  }
+
+  Serial.println("[SETUP WARN] SD init failed at default speed; retrying at 1 MHz.");
+  if (SD.begin(SD_CS, SPI, 1000000)) {
+    if (testSdWriteRead()) {
+      printSdCardInfo();
+      return true;
+    }
+    Serial.println("[SETUP WARN] SD mounted at fallback speed, but read/write verification failed.");
+    return false;
+  }
+
+  Serial.println("[SETUP WARN] SD init failed.");
+  return false;
+}
+
 void setup() {
   Serial.setRxBufferSize(8192);
   Serial.begin(115200);
   delay(1000);
 
   Serial.println("\n========== ELQDRONE STARTUP ==========\n");
+
+  Serial.println("[SETUP] Starting Wi-Fi AP before modem and storage init...");
+  webInit();
+  setupComplete = true;
+  Serial.println("[SETUP] Wi-Fi AP is live. Continuing background initialization.");
+
   Serial.println("[SETUP] Initializing SD card...");
-  Serial.print("[SETUP] SD CS pin: GPIO");
-  Serial.println(SD_CS);
-
-  if (!SD.begin(SD_CS)) {
-    Serial.println("[SETUP ERROR] SD card mount failed at default SPI speed (4 MHz).");
-    Serial.println("[SETUP] Diagnotics:");
-    Serial.println("[SETUP]   - Check SD card is inserted and powered");
-    Serial.println("[SETUP]   - Check CS wiring: ESP32 GPIO5 <- SD_CS");
-    Serial.println("[SETUP]   - Check SPI wiring: MOSI(GPIO23), MISO(GPIO19), CLK(GPIO18)");
-    Serial.println("[SETUP] Retrying SD init at 1 MHz...");
-
-    if (!SD.begin(SD_CS, SPI, 1000000)) {
-      Serial.println("[SETUP FATAL] SD card mount failed at 1 MHz too.");
-      Serial.println("[SETUP FATAL] Stopping. Fix SD card wiring and power, then restart.");
-      while (true) {
-        delay(1000);
-      }
-    }
-  }
-
-  Serial.println("[SETUP] SD card mounted successfully.");
-
-  if (!testSdWriteRead()) {
-    Serial.println("[SETUP FATAL] SD write/read test failed.");
-    Serial.println("[SETUP FATAL] SD card is mounted but not writable.");
-    Serial.println("[SETUP FATAL] Possible causes: card is write-protected, or damaged.");
-    while (true) {
-      delay(1000);
-    }
-  }
-
-  Serial.println("[SETUP] SD write/read test passed.");
-  printSdCardInfo();
-  Serial.print("[SETUP] /test.txt exists = ");
-  Serial.println(SD.exists("/test.txt") ? "YES" : "NO");
+  sdCardAvailable = initializeSdCard();
+  Serial.println(sdCardAvailable ? "[SETUP] SD card ready." : "[SETUP] SD card unavailable; captive portal only.");
 
   // Initialize modules that depend on modem order.
   lteInit();
-  Serial.println("[SETUP] PPP autostart is disabled. Use STARTPPP command to begin data session.");
+  Serial.println("[SETUP] PPP gateway autostart is enabled when modem becomes responsive.");
   gpsInit();
-  webInit();
-  setupComplete = true;
   Serial.println("[SETUP] System ready.");
 }
 

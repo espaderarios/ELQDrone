@@ -9,10 +9,12 @@
 #include "gps.h"
 #include "lte.h"
 
+extern bool sdCardAvailable;
+
 namespace {
-constexpr const char* AP_SSID = "ELQDrone";
+constexpr const char* AP_SSID = "ELQWifi";
 constexpr uint8_t DNS_PORT = 53;
-constexpr bool FORCE_CAPTIVE_PORTAL = true;
+constexpr bool FORCE_CAPTIVE_PORTAL = false;
 
 WebServer server(80);
 DNSServer dnsServer;
@@ -68,8 +70,8 @@ void sendPortalLandingPage() {
     "</head>\n"
     "<body>\n"
     "<div id='container'>\n"
-    "<h1>ELQDrone Network</h1>\n"
-    "<p>You are connected to the <strong>ELQDrone</strong> access point.</p>\n"
+    "<h1>ELQWifi Network</h1>\n"
+    "<p>You are connected to the <strong>ELQWifi</strong> access point.</p>\n"
     "<div class='status'>\n"
     "<strong>Network Status:</strong><br>\n"
     "Setting up internet gateway...\n"
@@ -391,6 +393,10 @@ String parseCmglToJsonArray(const String& cmglRaw) {
 }
 
 String readFileContent(const char* path, size_t maxBytes = 4096) {
+  if (!sdCardAvailable) {
+    return "";
+  }
+
   File file = SD.open(path, FILE_READ);
   if (!file) {
     return "";
@@ -424,6 +430,10 @@ String contentTypeFor(const String& path) {
 }
 
 bool serveFromSd(const String& requestPath) {
+  if (!sdCardAvailable) {
+    return false;
+  }
+
   String path = requestPath;
   if (path == "/") {
     path = "/www/index.html";

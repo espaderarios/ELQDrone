@@ -23,7 +23,7 @@ constexpr uint32_t LTE_BAUD = 115200;
 constexpr uint32_t LTE_BAUD_FALLBACKS[] = {115200, 9600, 57600, 38400};
 constexpr uint32_t LTE_PPP_UART_BAUD = 115200;
 constexpr uint32_t LTE_PWRKEY_LOW_MS = 1800;
-constexpr uint32_t LTE_BOOT_WAIT_MS = 12000;
+constexpr uint32_t LTE_BOOT_WAIT_MS = 20000;
 constexpr uint32_t LTE_GATEWAY_RETRY_MS = 15000;
 constexpr int LTE_MAX_PROBE_FAILURES_BEFORE_RESET = 6;
  constexpr uint32_t LTE_ATTACH_TIMEOUT_MS = 18000;
@@ -40,6 +40,7 @@ bool modemResponsive = false;
 uint32_t activeLteBaud = LTE_BAUD;
 int activeUartRxPin = LTE_UART_RX_PIN;
 int activeUartTxPin = LTE_UART_TX_PIN;
+bool activeUartInvert = false;
 unsigned long lastProbeMs = 0;
 bool statusDumpDone = false;
 unsigned long lastGatewayAttemptMs = 0;
@@ -162,6 +163,26 @@ void enableApNat() {
 #endif
 }
 
+void resetPppSessionState(const char* reason) {
+  if (reason != nullptr && reason[0] != '\0') {
+    Serial.print("[LTE] Resetting PPP session state: ");
+    Serial.println(reason);
+  }
+
+  pppHasIp = false;
+  currentLteData.dataConnected = false;
+  currentLteData.ipAddress = "";
+  dataModeActive = false;
+  pppRxBytes = 0;
+  pppTxBytes = 0;
+
+  if (pppNetif != nullptr) {
+    esp_netif_action_disconnected(pppNetif, nullptr, 0, nullptr);
+    esp_netif_action_stop(pppNetif, nullptr, 0, nullptr);
+  }
+  lastGatewayAttemptMs = 0;
+}
+
 void onPppGotIp(void* arg, esp_event_base_t base, int32_t id, void* data) {
   (void)arg;
   (void)base;
@@ -198,13 +219,7 @@ void onPppLostIp(void* arg, esp_event_base_t base, int32_t id, void* data) {
   Serial.print(pppRxBytes);
   Serial.print(" TX=");
   Serial.println(pppTxBytes);
-  pppRxBytes = 0;
-  pppTxBytes = 0;
-  if (pppNetif != nullptr) {
-    esp_netif_action_disconnected(pppNetif, nullptr, 0, nullptr);
-    esp_netif_action_stop(pppNetif, nullptr, 0, nullptr);
-  }
-  lastGatewayAttemptMs = 0;
+  resetPppSessionState("IP_EVENT_PPP_LOST_IP");
   Serial.println("[LTE] PPP lost IP.");
 }
 
@@ -290,11 +305,7 @@ void onPppStatus(void* arg, esp_event_base_t base, int32_t id, void* data) {
       id == NETIF_PPP_ERRORPEERDEAD || id == NETIF_PPP_ERRORIDLETIMEOUT || id == NETIF_PPP_ERRORCONNECTTIME ||
       id == NETIF_PPP_CONNECT_FAILED || id == NETIF_PPP_PHASE_TERMINATE || id == NETIF_PPP_PHASE_DISCONNECT ||
       id == NETIF_PPP_PHASE_DEAD) {
-    pppHasIp = false;
-    currentLteData.dataConnected = false;
-    currentLteData.ipAddress = "";
-    dataModeActive = false;
-    lastGatewayAttemptMs = 0;
+    resetPppSessionState("PPP status failure/terminate event");
   }
 }
 
@@ -337,7 +348,7 @@ bool switchUartBaud(uint32_t baud) {
   }
 
   lteSerial.flush();
-  lteSerial.begin(baud, SERIAL_8N1, activeUartRxPin, activeUartTxPin);
+  lteSerial.begin(baud, SERIAL_8N1, activeUartRxPin, activeUartTxPin, activeUartInvert);
   delay(200);
 
   activeLteBaud = baud;
@@ -582,47 +593,59 @@ bool enterPppDataMode() {
     return false;
   }
 
-  Serial.print("[LTE] Setting APN: ");
-  Serial.println(apn);
-
-  if (!lteSendCommand((String("AT+CGDCONT=1,\"IP\",\"") + apn + "\"").c_str(), response, 4000)) {
-    Serial.println("[LTE] Failed to set APN context.");
-  }
-
-  if (useAuth) {
-    const String authCmd = String("AT+CGAUTH=1,") + LTE_PDP_AUTH_PAP + ",\"" + configuredApnUser + "\",\"" +
-                           configuredApnPass + "\"";
-    Serial.print("[LTE] Setting PDP auth (PAP) user: ");
-    Serial.println(configuredApnUser);
-    if (!lteSendCommand(authCmd.c_str(), response, 4000)) {
-      Serial.println("[LTE] Failed to set PDP auth. Continuing anyway...");
-    }
-  }
-
   if (!syncModemUartForPpp()) {
     Serial.println("[LTE] Continuing PPP dial with previous UART speed.");
   }
 
   (void)configureModemForUartPpp();
 
-  if (!activateAndVerifyPdpContext()) {
-    Serial.println("[LTE] PDP context is not ready for PPP dial.");
-    return false;
-  }
-
-  if (tryDialCommands()) {
-    return true;
-  }
-
-  if (apn != "internet.globe.com.ph") {
-    apn = "internet.globe.com.ph";
-    Serial.println("[LTE] Retrying with fallback APN: internet.globe.com.ph");
-    if (lteSendCommand((String("AT+CGDCONT=1,\"IP\",\"") + apn + "\"").c_str(), response, 4000)) {
-      if (activateAndVerifyPdpContext() && tryDialCommands()) {
-        configuredApn = apn;
-        currentLteData.apn = configuredApn;
-        return true;
+  String apnCandidates[3];
+  size_t apnCount = 0;
+  auto addApnCandidate = [&](const String& candidate) {
+    if (candidate.length() == 0) {
+      return;
+    }
+    for (size_t i = 0; i < apnCount; ++i) {
+      if (apnCandidates[i] == candidate) {
+        return;
       }
+    }
+    apnCandidates[apnCount++] = candidate;
+  };
+
+  addApnCandidate(apn);
+  addApnCandidate("internet");
+  addApnCandidate("internet.globe.com.ph");
+
+  for (size_t i = 0; i < apnCount; ++i) {
+    apn = apnCandidates[i];
+    Serial.print("[LTE] Setting APN: ");
+    Serial.println(apn);
+
+    if (!lteSendCommand((String("AT+CGDCONT=1,\"IP\",\"") + apn + "\"").c_str(), response, 4000)) {
+      Serial.println("[LTE] Failed to set APN context.");
+      continue;
+    }
+
+    if (useAuth) {
+      const String authCmd = String("AT+CGAUTH=1,") + LTE_PDP_AUTH_PAP + ",\"" + configuredApnUser + "\",\"" +
+                             configuredApnPass + "\"";
+      Serial.print("[LTE] Setting PDP auth (PAP) user: ");
+      Serial.println(configuredApnUser);
+      if (!lteSendCommand(authCmd.c_str(), response, 4000)) {
+        Serial.println("[LTE] Failed to set PDP auth. Continuing anyway...");
+      }
+    }
+
+    if (!activateAndVerifyPdpContext()) {
+      Serial.println("[LTE] PDP context is not ready for PPP dial.");
+      continue;
+    }
+
+    if (tryDialCommands()) {
+      configuredApn = apn;
+      currentLteData.apn = configuredApn;
+      return true;
     }
   }
 
@@ -733,7 +756,7 @@ bool sendAtAndWaitOk(uint32_t timeoutMs) {
 bool probeModemAtBaud(uint32_t baud, int attempts, uint32_t timeoutMs) {
   Serial.print("[LTE] Trying baud ");
   Serial.println(baud);
-  lteSerial.begin(baud, SERIAL_8N1, activeUartRxPin, activeUartTxPin);
+  lteSerial.begin(baud, SERIAL_8N1, activeUartRxPin, activeUartTxPin, activeUartInvert);
   delay(300);
 
   for (int attempt = 1; attempt <= attempts; ++attempt) {
@@ -814,23 +837,32 @@ bool probeModemOnce() {
       {LTE_UART_RX_ALT_PIN, LTE_UART_TX_ALT_PIN},
   };
 
+  const bool invertModes[2] = {false, true};
+
   for (int mapIndex = 0; mapIndex < 2; ++mapIndex) {
-    activeUartRxPin = pinMaps[mapIndex][0];
-    activeUartTxPin = pinMaps[mapIndex][1];
+    for (int invertIndex = 0; invertIndex < 2; ++invertIndex) {
+      activeUartRxPin = pinMaps[mapIndex][0];
+      activeUartTxPin = pinMaps[mapIndex][1];
+      activeUartInvert = invertModes[invertIndex];
 
-    Serial.print("[LTE] Probing UART mapping RX=GPIO");
-    Serial.print(activeUartRxPin);
-    Serial.print(", TX=GPIO");
-    Serial.println(activeUartTxPin);
+      Serial.print("[LTE] Probing UART mapping RX=GPIO");
+      Serial.print(activeUartRxPin);
+      Serial.print(", TX=GPIO");
+      Serial.print(activeUartTxPin);
+      Serial.print(", invert=");
+      Serial.println(activeUartInvert ? "ON" : "OFF");
 
-    for (size_t i = 0; i < sizeof(LTE_BAUD_FALLBACKS) / sizeof(LTE_BAUD_FALLBACKS[0]); ++i) {
-      if (probeModemAtBaud(LTE_BAUD_FALLBACKS[i], 3, 2000)) {
-        consecutiveProbeFailures = 0;
-        Serial.print("[LTE] Working UART mapping locked: RX=GPIO");
-        Serial.print(activeUartRxPin);
-        Serial.print(", TX=GPIO");
-        Serial.println(activeUartTxPin);
-        return true;
+      for (size_t i = 0; i < sizeof(LTE_BAUD_FALLBACKS) / sizeof(LTE_BAUD_FALLBACKS[0]); ++i) {
+        if (probeModemAtBaud(LTE_BAUD_FALLBACKS[i], 3, 2000)) {
+          consecutiveProbeFailures = 0;
+          Serial.print("[LTE] Working UART mapping locked: RX=GPIO");
+          Serial.print(activeUartRxPin);
+          Serial.print(", TX=GPIO");
+          Serial.print(activeUartTxPin);
+          Serial.print(", invert=");
+          Serial.println(activeUartInvert ? "ON" : "OFF");
+          return true;
+        }
       }
     }
   }
@@ -890,11 +922,23 @@ bool lteSendCommand(const char* cmd, String& response, uint32_t timeoutMs) {
   const unsigned long startMs = millis();
   response = "";
   uint32_t bytesRx = 0;
+  uint32_t zeroBytes = 0;
 
   while (millis() - startMs < timeoutMs) {
     while (lteSerial.available()) {
       uint8_t byte = lteSerial.read();
       bytesRx++;
+      if (byte == 0x00) {
+        zeroBytes++;
+        // If we only get null bytes, treat it as invalid UART framing/noise and fail fast.
+        if (zeroBytes >= 128 && zeroBytes == bytesRx) {
+          response = "UART noise (all 0x00 bytes)";
+          Serial.println("[LTE] [DIAG] RX appears to be null-byte noise; aborting command read.");
+          return false;
+        }
+        continue;
+      }
+
       response += static_cast<char>(byte);
       
       // Log every 10 bytes or non-printable bytes
@@ -1112,15 +1156,24 @@ void lteInit() {
   Serial.println(LTE_BAUD);
 
   Serial.println("[LTE] Starting UART 2...");
-  lteSerial.begin(LTE_BAUD, SERIAL_8N1, LTE_UART_RX_PIN, LTE_UART_TX_PIN);
+  lteSerial.begin(LTE_BAUD, SERIAL_8N1, LTE_UART_RX_PIN, LTE_UART_TX_PIN, activeUartInvert);
   delay(500);
   Serial.println("[LTE] UART 2 initialized.");
 
-  Serial.println("[LTE] Pulsing PWRKEY to power on SIM7600G...");
-  pulsePwrKey();
+  // Keep PWRKEY released by default so we don't accidentally hold the modem off.
+  pinMode(LTE_PWRKEY_PIN, OUTPUT);
+  digitalWrite(LTE_PWRKEY_PIN, HIGH);
+  delay(50);
 
-  waitForModemBoot("first power-on");
+  Serial.println("[LTE] Probing modem before PWRKEY pulse (safe startup check)...");
   modemResponsive = probeModemOnce();
+
+  if (!modemResponsive) {
+    Serial.println("[LTE] Modem not responsive; pulsing PWRKEY for bring-up...");
+    pulsePwrKey();
+    waitForModemBoot("first power-on");
+    modemResponsive = probeModemOnce();
+  }
 
   if (!modemResponsive) {
     Serial.println("[LTE] First modem bring-up attempt failed; retrying power cycle once.");
@@ -1162,8 +1215,8 @@ void lteLoop() {
   const unsigned long now = millis();
   if (!modemResponsive && (now - lastProbeMs >= 5000)) {
     lastProbeMs = now;
-    Serial.println("[LTE] Periodic AT probe...");
-    modemResponsive = sendAtAndWaitOk(1500);
+    Serial.println("[LTE] Periodic full modem probe (all UART maps/baud rates)...");
+    modemResponsive = probeModemOnce();
     if (modemResponsive) {
       consecutiveProbeFailures = 0;
       Serial.println("[LTE] SIM7600G became responsive.");
@@ -1172,13 +1225,17 @@ void lteLoop() {
       dumpModemStatus();
     } else {
       ++consecutiveProbeFailures;
-      Serial.print("[LTE] AT probe failed count: ");
+      Serial.print("[LTE] Full probe failed count: ");
       Serial.println(consecutiveProbeFailures);
       if (consecutiveProbeFailures >= LTE_MAX_PROBE_FAILURES_BEFORE_RESET) {
         consecutiveProbeFailures = 0;
         modemResponsive = recoverModemAndProbe();
       }
     }
+  }
+
+  if (modemResponsive) {
+    (void)startInternetGateway();
   }
 
 }

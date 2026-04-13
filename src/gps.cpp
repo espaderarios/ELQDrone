@@ -6,6 +6,8 @@
 
 #include "lte.h"
 
+extern bool sdCardAvailable;
+
 namespace {
 constexpr uint32_t GPS_STATUS_INTERVAL_MS = 10000;
 constexpr uint32_t GPS_LOG_INTERVAL_MS = 30000;
